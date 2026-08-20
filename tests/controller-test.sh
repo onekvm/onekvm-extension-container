@@ -64,6 +64,11 @@ printf '%s' "$create" | grep -q '"ok":true'
 printf '%s' "$create" | grep -q '"nspawn_applied":false'
 test -f "$data/machines/web.json"
 
+clone_fail=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"create","request":{"name":"web2","image":"alpine","from_image":"alpine","network":"host","pull":false}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$clone_fail" | grep -q '"ok":false'
+test ! -f "$data/machines/web2.json"
+
 if printf '%s' '{"event":"invoke","extension_id":"container","method":"create","request":{"name":"badmount","image":"docker.io/library/alpine:latest","network":"host","mounts":[{"source":"/tmp/../etc","target":"/data"}],"pull":false}}' |
     ONEKVM_EXTENSION_DATA="$data" "$build/onekvm-container" --controller; then
   echo "parent-directory bind mount was accepted" >&2

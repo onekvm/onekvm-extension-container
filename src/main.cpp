@@ -1463,10 +1463,6 @@ bool Controller(std::string &error) {
       PrintInvoke("{\"ok\":false,\"error\":\"machine not found\"}");
       return true;
     }
-    if (!WriteSpec(spec)) {
-      error = "cannot write machine spec";
-      return false;
-    }
     std::string from_image;
     ObjectString(request, "from_image", from_image);
     if (!from_image.empty()) {
@@ -1474,7 +1470,7 @@ bool Controller(std::string &error) {
         error = "source image name is invalid";
         return false;
       }
-      if (from_image != spec.name) {
+      if (method == "create" && from_image != spec.name) {
         std::string output;
         std::string command_error;
         if (!RunCommand({"/usr/bin/machinectl", "clone", from_image, spec.name},
@@ -1484,6 +1480,10 @@ bool Controller(std::string &error) {
           return true;
         }
       }
+    }
+    if (!WriteSpec(spec)) {
+      error = "cannot write machine spec";
+      return false;
     }
     const std::string nspawn_path = WriteNspawnFile(spec);
     bool pull = method == "create" && from_image.empty();
