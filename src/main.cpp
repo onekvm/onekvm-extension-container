@@ -1,0 +1,534 @@
+#include "term.hpp"
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <cctype>
+#include <cerrno>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+constexpr std::string_view kExtensionID = "container";
+constexpr std::size_t kMaxControllerInput = 1U << 20;
+constexpr int kCommandTimeoutSeconds = 8;
+
+void SkipWhitespace(std::string_view input, std::size_t &position) {
+  while (position < input.size() &&
+         std::isspace(static_cast<unsigned char>(input[position])))
+    ++position;
+}
+
+bool ParseJSONString(std::string_view input, std::size_t &position,
+                     std::string &output);
+
+bool SkipJSONValue(std::string_view input, std::size_t &position,
+                   unsigned depth) {
+  if (depth > 32)
+    return false;
+  SkipWhitespace(input, position);
+  if (position >= input.size())
+    return false;
+  if (input[position] == '"') {
+    std::string ignored;
+    return ParseJSONString(input, position, ignored);
+  }
+  if (input[position] == '{') {
+    ++position;
+    SkipWhitespace(input, position);
+    if (position < input.size() && input[position] == '}') {
+      ++position;
+      return true;
+    }
+    while (position < input.size()) {
+      std::string key;
+      if (!ParseJSONString(input, position, key))
+        return false;
+      SkipWhitespace(input, position);
+      if (position >= input.size() || input[position++] != ':' ||
+          !SkipJSONValue(input, position, depth + 1))
+        return false;
+      SkipWhitespace(input, position);
+      if (position < input.size() && input[position] == ',') {
+        ++position;
+        SkipWhitespace(input, position);
+        continue;
+      }
+      if (position < input.size() && input[position] == '}') {
+        ++position;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+  if (input[position] == '[') {
+    ++position;
+    SkipWhitespace(input, position);
+    if (position < input.size() && input[position] == ']') {
+      ++position;
+      return true;
+    }
+    while (SkipJSONValue(input, position, depth + 1)) {
+      SkipWhitespace(input, position);
+      if (position < input.size() && input[position] == ',') {
+        ++position;
+        SkipWhitespace(input, position);
+        continue;
+      }
+      if (position < input.size() && input[position] == ']') {
+        ++position;
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+  if (input.compare(position, 4, "true") == 0) {
+    position += 4;
+    return true;
+  }
+  if (input.compare(position, 5, "false") == 0) {
+    position += 5;
+    return true;
+  }
+  if (input.compare(position, 4, "null") == 0) {
+    position += 4;
+    return true;
+  }
+  if (input[position] == '-' ||
+      std::isdigit(static_cast<unsigned char>(input[position]))) {
+    if (input[position] == '-')
+      ++position;
+    if (position >= input.size() ||
+        !std::isdigit(static_cast<unsigned char>(input[position])))
+      return false;
+    while (position < input.size() &&
+           std::isdigit(static_cast<unsigned char>(input[position])))
+      ++position;
+    return true;
+  }
+  return false;
+}
+
+bool ParseJSONString(std::string_view input, std::size_t &position,
+                     std::string &output) {
+  if (position >= input.size() || input[position++] != '"')
+    return false;
+  output.clear();
+  while (position < input.size()) {
+    const unsigned char character =
+        static_cast<unsigned char>(input[position++]);
+    if (character == '"')
+      return true;
+    if (character < 0x20)
+      return false;
+    if (character != '\\') {
+      output.push_back(static_cast<char>(character));
+      continue;
+    }
+    if (position >= input.size())
+      return false;
+    switch (input[position++]) {
+    case '"':
+    case '\\':
+    case '/':
+      output.push_back(input[position - 1]);
+      break;
+    case 'b':
+      output.push_back('\b');
+      break;
+    case 'f':
+      output.push_back('\f');
+      break;
+    case 'n':
+      output.push_back('\n');
+      break;
+    case 'r':
+      output.push_back('\r');
+      break;
+    case 't':
+      output.push_back('\t');
+      break;
+    default:
+      return false;
+    }
+  }
+  return false;
+}
+
+bool FindObjectMember(std::string_view object, std::string_view key,
+                      std::string_view &value) {
+  std::size_t position = 0;
+  SkipWhitespace(object, position);
+  if (position >= object.size() || object[position++] != '{')
+    return false;
+  SkipWhitespace(object, position);
+  while (position < object.size() && object[position] != '}') {
+    std::string member;
+    if (!ParseJSONString(object, position, member))
+      return false;
+    SkipWhitespace(object, position);
+    if (position >= object.size() || object[position++] != ':')
+      return false;
+    SkipWhitespace(object, position);
+    const std::size_t begin = position;
+    if (!SkipJSONValue(object, position, 1))
+      return false;
+    if (member == key) {
+      value = object.substr(begin, position - begin);
+      return true;
+    }
+    SkipWhitespace(object, position);
+    if (position < object.size() && object[position] == ',') {
+      ++position;
+      SkipWhitespace(object, position);
+    }
+  }
+  return false;
+}
+
+bool ObjectString(std::string_view object, std::string_view key,
+                  std::string &value) {
+  std::string_view encoded;
+  if (!FindObjectMember(object, key, encoded))
+    return false;
+  std::size_t position = 0;
+  if (!ParseJSONString(encoded, position, value))
+    return false;
+  SkipWhitespace(encoded, position);
+  return position == encoded.size();
+}
+
+bool ObjectBool(std::string_view object, std::string_view key, bool &value) {
+  std::string_view encoded;
+  if (!FindObjectMember(object, key, encoded))
+    return false;
+  std::size_t position = 0;
+  SkipWhitespace(encoded, position);
+  if (encoded.compare(position, 4, "true") == 0) {
+    value = true;
+    position += 4;
+  } else if (encoded.compare(position, 5, "false") == 0) {
+    value = false;
+    position += 5;
+  } else {
+    return false;
+  }
+  SkipWhitespace(encoded, position);
+  return position == encoded.size();
+}
+
+std::string JSONEscape(std::string_view input) {
+  std::string output;
+  output.reserve(input.size() + 8);
+  for (const unsigned char character :
+       std::string_view(input.data(), input.size())) {
+    switch (character) {
+    case '"':
+      output += "\\\"";
+      break;
+    case '\\':
+      output += "\\\\";
+      break;
+    case '\n':
+      output += "\\n";
+      break;
+    case '\r':
+      output += "\\r";
+      break;
+    case '\t':
+      output += "\\t";
+      break;
+    default:
+      if (character < 0x20) {
+        char buffer[8];
+        std::snprintf(buffer, sizeof(buffer), "\\u%04x", character);
+        output += buffer;
+      } else {
+        output.push_back(static_cast<char>(character));
+      }
+    }
+  }
+  return output;
+}
+
+bool FileExists(const char *path) {
+  struct stat info {};
+  return stat(path, &info) == 0 && S_ISREG(info.st_mode);
+}
+
+bool PidNamespaceAvailable() {
+  struct stat info {};
+  return lstat("/proc/self/ns/pid", &info) == 0;
+}
+
+bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
+                std::string &error) {
+  if (arguments.empty() || arguments.size() > 8)
+    return false;
+  int pipefd[2];
+  if (pipe(pipefd) != 0) {
+    error = std::strerror(errno);
+    return false;
+  }
+  const pid_t child = fork();
+  if (child < 0) {
+    close(pipefd[0]);
+    close(pipefd[1]);
+    error = std::strerror(errno);
+    return false;
+  }
+  if (child == 0) {
+    close(pipefd[0]);
+    if (dup2(pipefd[1], STDOUT_FILENO) < 0 ||
+        dup2(pipefd[1], STDERR_FILENO) < 0)
+      _exit(127);
+    close(pipefd[1]);
+    std::vector<char *> argv;
+    argv.reserve(arguments.size() + 1);
+    for (const std::string &argument : arguments)
+      argv.push_back(const_cast<char *>(argument.c_str()));
+    argv.push_back(nullptr);
+    execv(argv[0], argv.data());
+    _exit(127);
+  }
+  close(pipefd[1]);
+  const int flags = fcntl(pipefd[0], F_GETFL, 0);
+  if (flags >= 0)
+    fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+  output.clear();
+  const std::time_t deadline = std::time(nullptr) + kCommandTimeoutSeconds;
+  int status = 0;
+  bool reaped = false;
+  while (!reaped) {
+    const std::time_t now = std::time(nullptr);
+    if (now >= deadline) {
+      kill(child, SIGKILL);
+      waitpid(child, &status, 0);
+      close(pipefd[0]);
+      error = "command timed out";
+      return false;
+    }
+    struct pollfd pfd = {pipefd[0], POLLIN, 0};
+    int wait_ms = static_cast<int>((deadline - now) * 1000);
+    if (wait_ms > 1000)
+      wait_ms = 1000;
+    if (wait_ms < 1)
+      wait_ms = 1;
+    const int ready = poll(&pfd, 1, wait_ms);
+    if (ready > 0 && (pfd.revents & POLLIN)) {
+      char buffer[512];
+      const ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
+      if (n > 0 && output.size() + static_cast<std::size_t>(n) <= 8192)
+        output.append(buffer, static_cast<std::size_t>(n));
+    }
+    const pid_t done = waitpid(child, &status, WNOHANG);
+    if (done == child)
+      reaped = true;
+    else if (done < 0) {
+      close(pipefd[0]);
+      error = std::strerror(errno);
+      return false;
+    }
+  }
+  for (;;) {
+    char buffer[512];
+    const ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
+    if (n > 0) {
+      if (output.size() + static_cast<std::size_t>(n) <= 8192)
+        output.append(buffer, static_cast<std::size_t>(n));
+      continue;
+    }
+    break;
+  }
+  close(pipefd[0]);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    error = output.empty() ? "command failed" : output;
+    return false;
+  }
+  return true;
+}
+
+bool ValidMachineName(std::string_view name) {
+  if (name.empty() || name.size() > 64)
+    return false;
+  if (!std::isalnum(static_cast<unsigned char>(name[0])))
+    return false;
+  for (const unsigned char character : name) {
+    if (!std::isalnum(character) && character != '-' && character != '_')
+      return false;
+  }
+  return true;
+}
+
+bool ValidImageRef(std::string_view ref) {
+  if (ref.empty() || ref.size() > 256)
+    return false;
+  for (const unsigned char character : ref) {
+    if (character < 0x20 || character == ' ' || character == '"' ||
+        character == '\\')
+      return false;
+  }
+  return true;
+}
+
+int Health() {
+  if (!FileExists("/usr/bin/systemd-nspawn") ||
+      !FileExists("/usr/bin/importctl") || !FileExists("/usr/bin/machinectl")) {
+    std::cerr << "host systemd-container tools are missing\n";
+    return 1;
+  }
+  return 0;
+}
+
+void PrintEnsureTerm() {
+  std::cout << "{\"actions\":[{\"type\":\"ensure\",\"name\":\"term\","
+               "\"command\":[\"bin/onekvm-container\",\"--term\"],"
+               "\"restart\":\"always\"}]}";
+}
+
+void PrintRemoveAll() { std::cout << "{\"actions\":[{\"type\":\"remove_all\"}]}"; }
+
+void PrintInvoke(const std::string &body) {
+  std::cout << "{\"actions\":[],\"response\":" << body << "}";
+}
+
+bool Controller(std::string &error) {
+  std::string input((std::istreambuf_iterator<char>(std::cin)),
+                    std::istreambuf_iterator<char>());
+  if (input.size() > kMaxControllerInput) {
+    error = "controller event exceeds 1 MiB";
+    return false;
+  }
+  std::string event;
+  std::string extension_id;
+  if (!ObjectString(input, "event", event) ||
+      !ObjectString(input, "extension_id", extension_id) ||
+      extension_id != kExtensionID) {
+    error = "unsupported controller event";
+    return false;
+  }
+  if (event != "invoke") {
+    if (event != "enable" && event != "disable" && event != "reconcile" &&
+        event != "config_changed") {
+      error = "unsupported controller lifecycle event " + event;
+      return false;
+    }
+    bool enabled = true;
+    ObjectBool(input, "enabled", enabled);
+    if (event == "disable" || !enabled)
+      PrintRemoveAll();
+    else
+      PrintEnsureTerm();
+    return true;
+  }
+
+  std::string method;
+  ObjectString(input, "method", method);
+  std::string_view request;
+  FindObjectMember(input, "request", request);
+
+  if (method == "status") {
+    const bool nspawn = FileExists("/usr/bin/systemd-nspawn");
+    const bool importctl = FileExists("/usr/bin/importctl");
+    const bool machinectl = FileExists("/usr/bin/machinectl");
+    const bool pid_ns = PidNamespaceAvailable();
+    std::ostringstream body;
+    body << "{\"nspawn\":" << (nspawn ? "true" : "false")
+         << ",\"importctl\":" << (importctl ? "true" : "false")
+         << ",\"machinectl\":" << (machinectl ? "true" : "false")
+         << ",\"pid_ns\":" << (pid_ns ? "true" : "false")
+         << ",\"term\":\"/api/plugins/container/term\"}";
+    PrintInvoke(body.str());
+    return true;
+  }
+
+  if (method == "list") {
+    std::string output;
+    std::string command_error;
+    if (!RunCommand({"/usr/bin/machinectl", "list", "--no-pager"}, output,
+                    command_error)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
+                  "\"}");
+      return true;
+    }
+    PrintInvoke("{\"ok\":true,\"machines\":\"" + JSONEscape(output) + "\"}");
+    return true;
+  }
+
+  std::string name;
+  ObjectString(request, "name", name);
+  if (!ValidMachineName(name)) {
+    error = "machine name must be 1-64 letters, digits, '-' or '_'";
+    return false;
+  }
+
+  if (method == "start" || method == "stop") {
+    std::string output;
+    std::string command_error;
+    const char *verb = method == "start" ? "start" : "stop";
+    if (!RunCommand({"/usr/bin/machinectl", verb, name}, output,
+                    command_error)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
+                  "\"}");
+      return true;
+    }
+    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) + "\"}");
+    return true;
+  }
+
+  if (method == "pull") {
+    std::string image;
+    ObjectString(request, "image", image);
+    if (!ValidImageRef(image)) {
+      error = "OCI image reference is empty or contains control characters";
+      return false;
+    }
+    std::string output;
+    std::string command_error;
+    if (!RunCommand({"/usr/bin/importctl", "pull-oci", image, name}, output,
+                    command_error)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
+                  "\"}");
+      return true;
+    }
+    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) + "\"}");
+    return true;
+  }
+
+  error = "unknown public method " + method;
+  return false;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  std::string error;
+  if (argc == 2 && std::string_view(argv[1]) == "--controller") {
+    if (Controller(error))
+      return 0;
+  } else if (argc == 2 && std::string_view(argv[1]) == "--health") {
+    return Health();
+  } else if (argc == 2 && std::string_view(argv[1]) == "--term") {
+    return RunTerm();
+  } else {
+    error = "usage: onekvm-container --controller|--health|--term";
+  }
+  std::cerr << "onekvm-container: " << error << '\n';
+  return 1;
+}

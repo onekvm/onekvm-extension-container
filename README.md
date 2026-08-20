@@ -1,0 +1,36 @@
+# OneKVM container extension
+
+[简体中文](README.zh-CN.md)
+
+Loads nspawn-related kernel modules and exposes a settings page for
+systemd-nspawn / `importctl` machines on the OneKVM host.
+
+> **Packaging:** this repository is source only. Official IPKs and the `.ipks`
+> bundle are built by `onekvm-distro`.
+
+## What it does
+
+- Declares `bridge`, `macvlan`, and `veth` so the plugin manager can
+  `modprobe` them before the extension starts (built-in kernels still
+  succeed). `loop` and `dm-mod` stay in the base kernel for RAUC and USB MSD.
+- Checks that `systemd-nspawn` and `importctl` exist on the host.
+- Lists, starts, and stops machines via `machinectl`.
+- Pulls OCI images with `importctl pull-oci` (needs host `systemd-container`
+  and `libarchive`).
+- Opens a machine terminal in the settings page. The page calls the host UI
+  `OneKVMPluginUI.v1.xterm` runtime (do not bundle xterm.js) and the
+  controller `ensure`s a WebSocket PTY on `term.sock`, proxied at
+  `/api/plugins/container/term`. The PTY runs `machinectl shell`.
+
+The extension process is sandboxed. Container runtimes stay in host
+`systemd-container`; this package does not embed `nspawn`.
+
+## Kernel module IPKs
+
+NanoKVM ships loadable modules as `onekvm-kernel-module-container`. The
+OpenEmbedded recipe `onekvm-extension-container-ipks` packs that IPK with the
+extension into an `onekvm-ipks` v1 bundle for plugin-manager upload.
+
+## License
+
+GNU General Public License v3.0. See [`LICENSE`](LICENSE).

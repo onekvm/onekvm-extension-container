@@ -1,0 +1,99 @@
+{
+  "manifest_version": 1,
+  "id": "container",
+  "i18n": {
+    "default": {
+      "name": "Containers",
+      "description": "Loads nspawn kernel modules and manages systemd-nspawn OCI/tar machines on the OneKVM host."
+    },
+    "zh": {
+      "name": "容器",
+      "description": "加载 nspawn 内核模块，并在 OneKVM 主机上管理 systemd-nspawn OCI/tar 机器。"
+    },
+    "zh-TW": {
+      "name": "容器",
+      "description": "載入 nspawn 核心模組，並在 OneKVM 主機上管理 systemd-nspawn OCI/tar 機器。"
+    }
+  },
+  "version": "@VERSION@",
+  "api_version": 2,
+  "architecture": "@ARCH@",
+  "kind": "service",
+  "author": "OneKVM",
+  "homepage": "https://github.com/onekvm/onekvm-extension-container",
+  "entrypoint": "bin/onekvm-container",
+  "kernel_modules": ["bridge", "macvlan", "veth"],
+  "permissions": ["network"],
+  "capabilities": [],
+  "services": [{
+    "id": "term",
+    "i18n": {
+      "default": {
+        "name": "Container terminal",
+        "description": "WebSocket PTY that attaches to a machine with machinectl shell."
+      },
+      "zh": {
+        "name": "容器终端",
+        "description": "通过 WebSocket PTY 用 machinectl shell 接入机器。"
+      },
+      "zh-TW": {
+        "name": "容器終端",
+        "description": "透過 WebSocket PTY 用 machinectl shell 接入機器。"
+      }
+    }
+  }],
+  "icon": {"source": "lucide", "name": "box"},
+  "page": {
+    "title": "Containers",
+    "renderer": "vue",
+    "entrypoint": "web/page.js",
+    "icon": {"source": "lucide", "name": "box"}
+  },
+  "controller": {
+    "runtime": "executable",
+    "entrypoint": "bin/onekvm-container",
+    "arguments": ["--controller"],
+    "timeout_seconds": 8
+  },
+  "routes": [
+    {"path": "term", "backend": "unix", "socket": "term.sock", "auth": "session"}
+  ],
+  "methods": {
+    "status": {"available_when_disabled": true},
+    "list": {},
+    "start": {},
+    "stop": {},
+    "pull": {}
+  },
+  "settings_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["machines_json"],
+    "properties": {
+      "machines_json": {
+        "type": "string",
+        "title": "Saved machines",
+        "default": "[]",
+        "maxLength": 4096,
+        "i18n": {
+          "default": "Saved machines",
+          "zh": "已保存的机器",
+          "zh-TW": "已儲存的機器"
+        }
+      }
+    }
+  },
+  "secret_fields": [],
+  "memory_budget": "24M",
+  "resource_limits": {
+    "memory_max": "24M",
+    "cpu_quota": "20%",
+    "tasks_max": 24,
+    "limit_nofile": 128
+  },
+  "healthcheck": {
+    "type": "exec",
+    "command": ["bin/onekvm-container", "--health"],
+    "timeout_seconds": 5
+  }
+}
