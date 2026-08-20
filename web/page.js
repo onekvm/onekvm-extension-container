@@ -10,13 +10,14 @@
   const labels = runtime.i18n.createMessages({
     'zh-TW': {
       title: '容器管理',
-      description: '管理 systemd-nspawn 容器與本機映像。Cube 約 193 MB RAM，請只用 riscv64 小型映像。',
       listTitle: '容器',
       imagesTitle: '映像',
       create: '建立容器',
       pullImage: '拉取映像',
       edit: '編輯',
       name: '名稱',
+      nameOptional: '本機名稱（可選）',
+      nameHint: '留空則使用映像倉庫名。',
       image: 'OCI 映像',
       localImage: '本機映像',
       network: '網路',
@@ -64,13 +65,14 @@
     },
     zh: {
       title: '容器管理',
-      description: '管理 systemd-nspawn 容器和本地镜像。Cube 大约 193 MB RAM，请只用 riscv64 小型镜像。',
       listTitle: '容器',
       imagesTitle: '镜像',
       create: '创建容器',
       pullImage: '拉取镜像',
       edit: '编辑',
       name: '名称',
+      nameOptional: '本地名称（可选）',
+      nameHint: '留空则使用镜像仓库名。',
       image: 'OCI 镜像',
       localImage: '本地镜像',
       network: '网络',
@@ -118,13 +120,14 @@
     },
     en: {
       title: 'Container manager',
-      description: 'Manage systemd-nspawn containers and local images. The Cube has about 193 MB RAM — use small linux/riscv64 images.',
       listTitle: 'Containers',
       imagesTitle: 'Images',
       create: 'Create container',
       pullImage: 'Pull image',
       edit: 'Edit',
       name: 'Name',
+      nameOptional: 'Local name (optional)',
+      nameHint: 'Leave empty to use the image repository name.',
       image: 'OCI image',
       localImage: 'Local image',
       network: 'Network',
@@ -231,6 +234,24 @@
     return { name: '', image: '' }
   }
 
+  function nameFromImageRef(value) {
+    let rest = String(value || '').trim()
+    const digest = rest.lastIndexOf('@')
+    if (digest >= 0) rest = rest.slice(0, digest)
+    const slash = rest.lastIndexOf('/')
+    if (slash >= 0) rest = rest.slice(slash + 1)
+    const colon = rest.lastIndexOf(':')
+    if (colon >= 0) rest = rest.slice(0, colon)
+    let name = ''
+    for (const character of rest.toLowerCase()) {
+      if (/[a-z0-9_-]/.test(character)) name += character
+      else if (character === '.' || character === '+') name += '-'
+    }
+    while (name.startsWith('-') || name.startsWith('_')) name = name.slice(1)
+    if (name.length > 64) name = name.slice(0, 64)
+    return namePattern.test(name) ? name : ''
+  }
+
   function termWebSocketURL(name, cols, rows) {
     const url = new URL('/api/plugins/container/term', window.location.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -284,9 +305,13 @@
           return pathPattern.test(source) && pathPattern.test(target)
         })
       })
+      const derivedImageName = computed(() => nameFromImageRef(imageEditor.value.image))
       const imageEditorValid = computed(() => {
         const draft = imageEditor.value
-        return namePattern.test(draft.name.trim()) && draft.image.trim().length > 0
+        if (draft.image.trim().length < 1) return false
+        const name = draft.name.trim()
+        if (name) return namePattern.test(name)
+        return derivedImageName.value.length > 0
       })
 
       let terminal = null
@@ -475,12 +500,14 @@
           error.value = labels.needEnabled
           return
         }
-        const name = imageEditor.value.name.trim()
         const image = imageEditor.value.image.trim()
+        const name = imageEditor.value.name.trim() || derivedImageName.value
         busy.value = `pull_image-${name}`
         error.value = ''
         try {
-          const result = await props.host.invoke('pull_image', { name, image })
+          const payload = { image }
+          if (imageEditor.value.name.trim()) payload.name = name
+          const result = await props.host.invoke('pull_image', payload)
           if (result && result.ok === false && result.error) {
             error.value = result.error
             return
@@ -665,16 +692,13 @@
 
       return () => h('section', { class: 'cm-page' }, [
         h('header', { class: 'cm-header' }, [
-          h('div', [
-            h('h2', labels.title),
-            h('p', { class: 'cm-copy' }, labels.description),
-          ]),
+          h('h2', labels.title),
           h(NSpace, { size: 'small' }, {
             default: () => [
               h(NButton, { size: 'small', onClick: refreshAll }, { default: () => labels.refresh }),
-              tab.value === 'images'
-                ? h(NButton, { type: 'primary', onClick: openPullImage, disabled: !enabled.value }, { default: () => labels.pullImage })
-                : h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || !enabled.value }, { default: () => labels.create }),
+              tab.value === 'containers'
+                ? h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || !enabled.value }, { default: () => labels.create })
+                : null,
             ],
           }),
         ]),
@@ -720,10 +744,9 @@
             }),
             h(NTabPane, { name: 'images', tab: labels.imagesTitle }, {
               default: () => h('article', { class: 'cm-list' }, [
+                h(NButton, { size: 'small', dashed: true, disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
                 images.value.length === 0 && !pulls.value.some(pullActive)
-                  ? h(NEmpty, { description: labels.emptyImages }, {
-                    extra: () => h(NButton, { size: 'small', type: 'primary', disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
-                  })
+                  ? h(NEmpty, { description: labels.emptyImages })
                   : null,
                 images.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
                   h('div', { class: 'cm-card-head' }, [
@@ -854,17 +877,17 @@
           style: { width: 'min(520px, 92vw)' },
         }, {
           default: () => h('div', { class: 'cm-editor' }, [
-            field(labels.name, h(NInput, {
-              value: imageEditor.value.name,
-              maxlength: 64,
-              placeholder: 'alpine',
-              'onUpdate:value': (value) => { imageEditor.value.name = value },
-            })),
             field(labels.image, h(NInput, {
               value: imageEditor.value.image,
               maxlength: 256,
               placeholder: labels.imagePlaceholder,
               'onUpdate:value': (value) => { imageEditor.value.image = value },
+            })),
+            field(labels.nameOptional, h(NInput, {
+              value: imageEditor.value.name,
+              maxlength: 64,
+              placeholder: derivedImageName.value || labels.nameHint,
+              'onUpdate:value': (value) => { imageEditor.value.name = value },
             })),
           ]),
           footer: () => h(NSpace, { justify: 'end' }, {

@@ -396,6 +396,38 @@ bool ValidImageRef(std::string_view ref) {
   return true;
 }
 
+std::string ImageNameFromRef(std::string_view ref) {
+  if (!ValidImageRef(ref))
+    return {};
+  std::string_view rest = ref;
+  const auto digest = rest.rfind('@');
+  if (digest != std::string_view::npos)
+    rest = rest.substr(0, digest);
+  const auto slash = rest.rfind('/');
+  if (slash != std::string_view::npos)
+    rest = rest.substr(slash + 1);
+  const auto colon = rest.rfind(':');
+  if (colon != std::string_view::npos)
+    rest = rest.substr(0, colon);
+  std::string name;
+  for (unsigned char character : rest) {
+    if (std::isupper(character))
+      character = static_cast<unsigned char>(std::tolower(character));
+    if (std::islower(character) || std::isdigit(character) ||
+        character == '-' || character == '_')
+      name.push_back(static_cast<char>(character));
+    else if (character == '.' || character == '+')
+      name.push_back('-');
+  }
+  while (!name.empty() && (name.front() == '-' || name.front() == '_'))
+    name.erase(name.begin());
+  if (name.size() > 64)
+    name.resize(64);
+  if (!ValidMachineName(name))
+    return {};
+  return name;
+}
+
 std::string DataDir() {
   const char *directory = std::getenv("ONEKVM_EXTENSION_DATA");
   if (directory == nullptr || *directory == '\0')
@@ -1389,6 +1421,25 @@ bool Controller(std::string &error) {
     return true;
   }
 
+  if (method == "pull_image") {
+    std::string image;
+    ObjectString(request, "image", image);
+    if (!ValidImageRef(image)) {
+      error = "OCI image reference is empty or contains control characters";
+      return false;
+    }
+    std::string name;
+    ObjectString(request, "name", name);
+    if (name.empty())
+      name = ImageNameFromRef(image);
+    if (!ValidMachineName(name)) {
+      error = "could not derive a local image name; set name explicitly";
+      return false;
+    }
+    PrintQueueImagePull(name, image);
+    return true;
+  }
+
   if (method == "create" || method == "update") {
     MachineSpec spec;
     if (!ParseSpec(request, spec, error))
@@ -1494,17 +1545,6 @@ bool Controller(std::string &error) {
               << PullInstanceName(name)
               << "\"}],\"response\":{\"ok\":true,\"name\":\""
               << JSONEscape(name) << "\"}}";
-    return true;
-  }
-
-  if (method == "pull_image") {
-    std::string image;
-    ObjectString(request, "image", image);
-    if (!ValidImageRef(image)) {
-      error = "OCI image reference is empty or contains control characters";
-      return false;
-    }
-    PrintQueueImagePull(name, image);
     return true;
   }
 

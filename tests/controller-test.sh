@@ -32,6 +32,16 @@ ONEKVM_EXTENSION_DATA="$build" printf '%s' '{"event":"invoke","extension_id":"co
 printf '%s' '{"event":"invoke","extension_id":"container","method":"pull_image","request":{"name":"alpine","image":"docker.io/library/alpine:latest"}}' |
   "$build/onekvm-container" --controller | grep -q '"name":"pull_alpine"'
 
+derived=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"pull_image","request":{"image":"docker.io/riscv64/alpine:latest"}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$derived" | grep -q '"name":"pull_alpine"'
+
+if printf '%s' '{"event":"invoke","extension_id":"container","method":"pull_image","request":{"image":"::"}}' |
+    "$build/onekvm-container" --controller; then
+  echo "undervable image name was accepted" >&2
+  exit 1
+fi
+
 if printf '%s' '{"event":"invoke","extension_id":"container","method":"start","request":{"name":"bad name"}}' |
     "$build/onekvm-container" --controller; then
   echo "invalid machine name was accepted" >&2
