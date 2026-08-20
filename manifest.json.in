@@ -89,7 +89,7 @@
   "resource_limits": {
     "memory_max": "24M",
     "cpu_quota": "20%",
-    "tasks_max": 24,
+    "tasks_max": 32,
     "limit_nofile": 128
   },
   "healthcheck": {

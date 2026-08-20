@@ -1,5 +1,6 @@
 #include "term.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -395,11 +396,46 @@ std::string DataDir() {
   return directory;
 }
 
-std::string PullStatePath() {
+std::string PullsDir() {
   const std::string directory = DataDir();
   if (directory.empty())
     return {};
-  return directory + "/pull.json";
+  return directory + "/pulls";
+}
+
+std::string PullStatePath(const std::string &name) {
+  const std::string directory = PullsDir();
+  if (directory.empty() || name.empty())
+    return {};
+  return directory + "/" + name + ".json";
+}
+
+std::string NspawnDir() {
+  const std::string directory = DataDir();
+  if (directory.empty())
+    return {};
+  return directory + "/nspawn";
+}
+
+bool EnsureDirectory(const std::string &path) {
+  if (path.empty())
+    return false;
+  if (mkdir(path.c_str(), 0750) != 0 && errno != EEXIST)
+    return false;
+  return true;
+}
+
+std::string PullInstanceName(std::string_view name) {
+  std::string id = "pull_";
+  for (const unsigned char character : name) {
+    if (character == '-')
+      id.push_back('_');
+    else
+      id.push_back(static_cast<char>(character));
+  }
+  if (id.size() > 63)
+    id.resize(63);
+  return id;
 }
 
 std::string LastDetailLine(std::string_view text) {
@@ -485,7 +521,9 @@ int LastPercent(std::string_view text) {
 void WritePullState(const std::string &name, const std::string &image,
                     const std::string &state, int percent,
                     const std::string &detail) {
-  const std::string path = PullStatePath();
+  if (!EnsureDirectory(PullsDir()))
+    return;
+  const std::string path = PullStatePath(name);
   if (path.empty())
     return;
   const std::string tmp = path + ".tmp";
@@ -502,15 +540,188 @@ void WritePullState(const std::string &name, const std::string &image,
   std::rename(tmp.c_str(), path.c_str());
 }
 
-std::string ReadPullState() {
-  const std::string path = PullStatePath();
-  if (path.empty())
-    return {};
-  std::ifstream input(path, std::ios::binary);
-  if (!input)
-    return {};
-  return std::string((std::istreambuf_iterator<char>(input)),
-                     std::istreambuf_iterator<char>());
+std::vector<std::string_view> JsonArrayObjects(std::string_view json) {
+  std::vector<std::string_view> objects;
+  std::size_t position = 0;
+  SkipWhitespace(json, position);
+  if (position >= json.size() || json[position] != '[')
+    return objects;
+  ++position;
+  SkipWhitespace(json, position);
+  while (position < json.size() && json[position] != ']') {
+    SkipWhitespace(json, position);
+    if (position >= json.size() || json[position] != '{')
+      break;
+    const std::size_t begin = position;
+    if (!SkipJSONValue(json, position, 1))
+      break;
+    objects.push_back(json.substr(begin, position - begin));
+    SkipWhitespace(json, position);
+    if (position < json.size() && json[position] == ',') {
+      ++position;
+      continue;
+    }
+    break;
+  }
+  return objects;
+}
+
+bool ValidAbsPath(std::string_view path) {
+  if (path.size() < 2 || path.size() > 256 || path[0] != '/')
+    return false;
+  if (path.find("..") != std::string_view::npos)
+    return false;
+  for (const unsigned char character : path) {
+    if (character < 0x20 || character == '\\' || character == '"')
+      return false;
+  }
+  return true;
+}
+
+bool ValidPortToken(std::string_view token) {
+  if (token.empty() || token.size() > 32)
+    return false;
+  std::string_view rest = token;
+  if (rest.compare(0, 4, "tcp:") == 0)
+    rest.remove_prefix(4);
+  else if (rest.compare(0, 4, "udp:") == 0)
+    rest.remove_prefix(4);
+  int parts = 1;
+  int value = 0;
+  bool digit = false;
+  for (const unsigned char character : rest) {
+    if (character == ':') {
+      if (!digit || value < 1 || value > 65535)
+        return false;
+      ++parts;
+      value = 0;
+      digit = false;
+      continue;
+    }
+    if (!std::isdigit(character))
+      return false;
+    value = value * 10 + (character - '0');
+    digit = true;
+    if (value > 65535)
+      return false;
+  }
+  return digit && value >= 1 && parts <= 2;
+}
+
+std::string NspawnPortLine(std::string_view token) {
+  std::string spec(token);
+  if (spec.compare(0, 4, "tcp:") != 0 && spec.compare(0, 4, "udp:") != 0)
+    spec = "tcp:" + spec;
+  return spec;
+}
+
+struct MachineMount {
+  std::string source;
+  std::string target;
+  bool read_only = false;
+};
+
+struct MachineSpec {
+  std::string name;
+  std::string image;
+  std::string network;
+  std::string ports;
+  std::vector<MachineMount> mounts;
+};
+
+MachineSpec ParseMachineObject(std::string_view object) {
+  MachineSpec spec;
+  ObjectString(object, "name", spec.name);
+  ObjectString(object, "image", spec.image);
+  ObjectString(object, "network", spec.network);
+  ObjectString(object, "ports", spec.ports);
+  if (spec.network != "port-forward")
+    spec.network = "host";
+  std::string_view mounts;
+  if (FindObjectMember(object, "mounts", mounts)) {
+    for (const std::string_view item : JsonArrayObjects(mounts)) {
+      MachineMount mount;
+      ObjectString(item, "source", mount.source);
+      ObjectString(item, "target", mount.target);
+      ObjectBool(item, "read_only", mount.read_only);
+      if (spec.mounts.size() >= 8)
+        break;
+      if (ValidAbsPath(mount.source) && ValidAbsPath(mount.target))
+        spec.mounts.push_back(mount);
+    }
+  }
+  return spec;
+}
+
+bool FindSavedMachine(std::string_view machines_json, std::string_view name,
+                      MachineSpec &spec) {
+  for (const std::string_view object : JsonArrayObjects(machines_json)) {
+    MachineSpec candidate = ParseMachineObject(object);
+    if (candidate.name == name) {
+      spec = candidate;
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string WriteNspawnFile(const MachineSpec &spec) {
+  std::ostringstream body;
+  body << "[Exec]\nBoot=yes\n\n[Network]\n";
+  if (spec.network == "port-forward") {
+    body << "Private=yes\nVirtualEthernet=yes\n";
+    std::string ports = spec.ports;
+    std::size_t begin = 0;
+    while (begin < ports.size()) {
+      const std::size_t comma = ports.find(',', begin);
+      std::string token = ports.substr(
+          begin, comma == std::string::npos ? std::string::npos : comma - begin);
+      while (!token.empty() && token.front() == ' ')
+        token.erase(token.begin());
+      while (!token.empty() && token.back() == ' ')
+        token.pop_back();
+      if (ValidPortToken(token))
+        body << "Port=" << NspawnPortLine(token) << "\n";
+      if (comma == std::string::npos)
+        break;
+      begin = comma + 1;
+    }
+  } else {
+    body << "Private=no\n";
+  }
+  body << "\n[Files]\n";
+  for (const MachineMount &mount : spec.mounts) {
+    if (mount.read_only)
+      body << "BindReadOnly=" << mount.source << ":" << mount.target << "\n";
+    else
+      body << "Bind=" << mount.source << ":" << mount.target << "\n";
+  }
+  const std::string content = body.str();
+  std::vector<std::string> destinations;
+  if (EnsureDirectory(NspawnDir()))
+    destinations.push_back(NspawnDir() + "/" + spec.name + ".nspawn");
+  destinations.push_back("/var/lib/machines/" + spec.name + ".nspawn");
+  destinations.push_back("/etc/systemd/nspawn/" + spec.name + ".nspawn");
+  std::string written;
+  for (const std::string &path : destinations) {
+    const std::string parent = path.substr(0, path.rfind('/'));
+    EnsureDirectory(parent);
+    const std::string tmp = path + ".tmp";
+    std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
+    if (!output)
+      continue;
+    output << content;
+    output.close();
+    if (!output || std::rename(tmp.c_str(), path.c_str()) != 0) {
+      unlink(tmp.c_str());
+      continue;
+    }
+    written = path;
+    if (path.rfind("/etc/systemd/nspawn/", 0) == 0 ||
+        path.rfind("/var/lib/machines/", 0) == 0)
+      break;
+  }
+  return written;
 }
 
 int RunPull(const std::string &name, const std::string &image) {
@@ -598,46 +809,99 @@ int RunPull(const std::string &name, const std::string &image) {
 }
 
 std::string ProgressBody() {
-  std::string stored = ReadPullState();
-  std::string name;
-  std::string image;
-  std::string state = "idle";
-  int percent = 0;
-  std::string detail;
-  ObjectString(stored, "name", name);
-  ObjectString(stored, "image", image);
-  ObjectString(stored, "state", state);
-  ObjectString(stored, "detail", detail);
-  std::string_view percent_value;
-  if (FindObjectMember(stored, "percent", percent_value)) {
-    std::size_t position = 0;
-    SkipWhitespace(percent_value, position);
-    int value = 0;
-    while (position < percent_value.size() &&
-           std::isdigit(static_cast<unsigned char>(percent_value[position]))) {
-      value = value * 10 + (percent_value[position] - '0');
-      ++position;
+  std::ostringstream pulls;
+  pulls << '[';
+  bool first = true;
+  const std::string directory = PullsDir();
+  if (!directory.empty()) {
+    DIR *dir = opendir(directory.c_str());
+    if (dir != nullptr) {
+      while (const dirent *entry = readdir(dir)) {
+        const std::string file = entry->d_name;
+        if (file.size() < 6 || file.compare(file.size() - 5, 5, ".json") != 0)
+          continue;
+        std::ifstream input(directory + "/" + file, std::ios::binary);
+        if (!input)
+          continue;
+        const std::string stored((std::istreambuf_iterator<char>(input)),
+                                 std::istreambuf_iterator<char>());
+        std::string name;
+        if (!ObjectString(stored, "name", name))
+          continue;
+        if (!first)
+          pulls << ',';
+        first = false;
+        pulls << stored;
+      }
+      closedir(dir);
     }
-    percent = value > 100 ? 100 : value;
   }
+  pulls << ']';
   std::string transfers;
   std::string transfer_error;
-  if (RunCommand({"/usr/bin/importctl", "--class=machine", "--json=short",
-                  "--no-pager", "list-transfers"},
-                 transfers, transfer_error)) {
-    const int parsed = LastPercent(transfers);
-    if (parsed >= 0 && (state == "running" || state == "queued" || name.empty()))
-      percent = parsed;
-    if (state == "idle" && parsed >= 0)
-      state = "running";
-  } else if (detail.empty()) {
-    detail = transfer_error;
-  }
+  RunCommand({"/usr/bin/importctl", "--class=machine", "--json=short",
+              "--no-pager", "list-transfers"},
+             transfers, transfer_error);
   std::ostringstream body;
-  body << "{\"ok\":true,\"name\":\"" << JSONEscape(name) << "\",\"image\":\""
-       << JSONEscape(image) << "\",\"state\":\"" << JSONEscape(state)
-       << "\",\"percent\":" << percent << ",\"detail\":\"" << JSONEscape(detail)
-       << "\",\"transfers\":\"" << JSONEscape(transfers) << "\"}";
+  body << "{\"ok\":true,\"pulls\":" << pulls.str() << ",\"transfers\":\""
+       << JSONEscape(transfers) << "\"}";
+  return body.str();
+}
+
+std::string ListBody() {
+  std::string output;
+  std::string command_error;
+  const bool json_ok = RunCommand(
+      {"/usr/bin/machinectl", "list", "--no-pager", "--json=short"}, output,
+      command_error);
+  if (!json_ok)
+    RunCommand({"/usr/bin/machinectl", "list", "--no-pager"}, output,
+               command_error);
+  std::ostringstream body;
+  body << "{\"ok\":true,\"machines\":[";
+  bool first = true;
+  for (const std::string_view object : JsonArrayObjects(output)) {
+    std::string name;
+    std::string class_name;
+    std::string service;
+    ObjectString(object, "machine", name);
+    if (name.empty())
+      ObjectString(object, "name", name);
+    ObjectString(object, "class", class_name);
+    ObjectString(object, "service", service);
+    if (!ValidMachineName(name))
+      continue;
+    if (!first)
+      body << ',';
+    first = false;
+    body << "{\"name\":\"" << JSONEscape(name) << "\",\"class\":\""
+         << JSONEscape(class_name) << "\",\"service\":\""
+         << JSONEscape(service) << "\",\"state\":\"running\"}";
+  }
+  if (first && output.find("No machines") == std::string::npos) {
+    std::istringstream lines(output);
+    std::string line;
+    while (std::getline(lines, line)) {
+      if (line.empty() || line.compare(0, 7, "MACHINE") == 0 ||
+          line.compare(0, 2, "No") == 0)
+        continue;
+      std::string name;
+      for (const unsigned char character : line) {
+        if (std::isspace(character))
+          break;
+        name.push_back(static_cast<char>(character));
+      }
+      if (!ValidMachineName(name))
+        continue;
+      if (!first)
+        body << ',';
+      first = false;
+      body << "{\"name\":\"" << JSONEscape(name)
+           << "\",\"class\":\"container\",\"service\":\"systemd-nspawn\","
+              "\"state\":\"running\"}";
+    }
+  }
+  body << "]}";
   return body.str();
 }
 
@@ -713,15 +977,7 @@ bool Controller(std::string &error) {
   }
 
   if (method == "list") {
-    std::string output;
-    std::string command_error;
-    if (!RunCommand({"/usr/bin/machinectl", "list", "--no-pager"}, output,
-                    command_error)) {
-      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
-                  "\"}");
-      return true;
-    }
-    PrintInvoke("{\"ok\":true,\"machines\":\"" + JSONEscape(output) + "\"}");
+    PrintInvoke(ListBody());
     return true;
   }
 
@@ -738,16 +994,29 @@ bool Controller(std::string &error) {
   }
 
   if (method == "start" || method == "stop") {
+    MachineSpec spec;
+    spec.name = name;
+    spec.network = "host";
+    std::string_view settings;
+    std::string machines_json;
+    if (FindObjectMember(input, "settings", settings))
+      ObjectString(settings, "machines_json", machines_json);
+    FindSavedMachine(machines_json, name, spec);
+    spec.name = name;
+    std::string nspawn_path;
+    if (method == "start")
+      nspawn_path = WriteNspawnFile(spec);
     std::string output;
     std::string command_error;
     const char *verb = method == "start" ? "start" : "stop";
     if (!RunCommand({"/usr/bin/machinectl", verb, name}, output,
                     command_error)) {
       PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
-                  "\"}");
+                  "\",\"nspawn\":\"" + JSONEscape(nspawn_path) + "\"}");
       return true;
     }
-    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) + "\"}");
+    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) +
+                "\",\"nspawn\":\"" + JSONEscape(nspawn_path) + "\"}");
     return true;
   }
 
@@ -758,8 +1027,22 @@ bool Controller(std::string &error) {
       error = "OCI image reference is empty or contains control characters";
       return false;
     }
-    std::cout << "{\"actions\":[{\"type\":\"ensure\",\"name\":\"pull\","
-                 "\"command\":[\"bin/onekvm-container\",\"--pull\",\""
+    MachineSpec spec;
+    spec.name = name;
+    spec.image = image;
+    spec.network = "host";
+    std::string_view settings;
+    std::string machines_json;
+    if (FindObjectMember(input, "settings", settings))
+      ObjectString(settings, "machines_json", machines_json);
+    FindSavedMachine(machines_json, name, spec);
+    spec.name = name;
+    spec.image = image;
+    WriteNspawnFile(spec);
+    WritePullState(name, image, "queued", 0, "queued");
+    std::cout << "{\"actions\":[{\"type\":\"ensure\",\"name\":\""
+              << PullInstanceName(name)
+              << "\",\"command\":[\"bin/onekvm-container\",\"--pull\",\""
               << JSONEscape(name) << "\",\"" << JSONEscape(image)
               << "\"],\"restart\":\"no\"}],\"response\":{\"ok\":true,"
                  "\"queued\":true,\"name\":\""

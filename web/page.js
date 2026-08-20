@@ -1,130 +1,162 @@
 (() => {
   const runtime = window.OneKVMPluginUI.v1
   const { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } = runtime.vue
-  const { NAlert, NButton, NInput, NProgress, NSpace, useMessage } = runtime.naive
+  const { NAlert, NButton, NCheckbox, NInput, NModal, NProgress, NSelect, NSpace, NTag, useMessage } = runtime.naive
   const namePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+  const pathPattern = /^\/(?!.*\.\.)[^\s\\"]{1,255}$/
   const labels = runtime.i18n.createMessages({
     'zh-TW': {
-      title: '容器機器',
-      description: '此擴充會載入 nspawn 核心模組。OCI 拉取與機器生命週期走主機 systemd-container。終端使用宿主 xterm.js，經 session WebSocket 接到 machinectl shell。Cube 約 193 MB RAM，請只用 riscv64 小型映像。',
-      host: '主機能力',
-      nspawn: 'systemd-nspawn',
-      importctl: 'importctl',
-      machinectl: 'machinectl',
-      pidNs: 'PID namespace',
-      yes: '可用',
-      no: '缺少',
-      listTitle: '已儲存機器',
+      title: '容器管理',
+      description: '管理 systemd-nspawn 容器：建立、拉取、啟動、終端、網路與掛載。Cube 約 193 MB RAM，請只用 riscv64 小型映像。',
+      ready: '就緒',
+      missing: '缺少',
+      listTitle: '容器',
+      create: '建立容器',
+      edit: '編輯',
       name: '名稱',
-      image: 'OCI 參照',
-      namePlaceholder: 'web',
-      imagePlaceholder: 'docker.io/library/alpine:latest',
-      add: '新增',
+      image: 'OCI 映像',
+      network: '網路',
+      netHost: 'Host',
+      netForward: '連接埠轉發',
+      ports: '連接埠',
+      portsHint: '例如 8080:80,443:443',
+      mounts: '儲存掛載',
+      source: '主機路徑',
+      target: '容器路徑',
+      readOnly: '唯讀',
+      addMount: '新增掛載',
+      confirm: '建立',
+      save: '儲存',
+      cancel: '取消',
       remove: '刪除',
-      save: '儲存清單',
-      refresh: '重新整理狀態',
-      listHost: '列出主機機器',
+      pull: '拉取',
       start: '啟動',
       stop: '停止',
-      pull: '拉取',
       connect: '終端',
       disconnect: '中斷',
-      termTitle: '容器終端',
-      termHint: '連線後會呼叫宿主打包的 xterm.js，並透過 /api/plugins/container/term 接入機器。',
-      empty: '尚未儲存機器。',
+      refresh: '重新整理',
+      running: '執行中',
+      stopped: '已停止',
+      empty: '尚未建立容器。',
       invalid: '名稱須為字母或數字開頭，最長 64 字元。',
       duplicate: '名稱不能重複。',
       tooLarge: '清單超過 4 KiB。',
-      saved: '清單已儲存。',
+      saved: '已儲存。',
+      created: '容器已建立。',
       pulled: '拉取已送出。',
       pulling: '正在拉取',
       pullDone: '拉取完成',
       pullFailed: '拉取失敗',
-      pullIdle: '尚未開始拉取。',
       needXterm: '宿主 UI 未提供 xterm.js，請更新 OneKVM UI。',
-      needEnabled: '請先啟用擴充，終端服務才會啟動。',
+      needEnabled: '請先啟用擴充。',
+      termTitle: '容器終端',
+      imagePlaceholder: 'docker.io/riscv64/alpine:latest',
     },
     zh: {
-      title: '容器机器',
-      description: '此扩展会加载 nspawn 内核模块。OCI 拉取和机器生命周期走主机 systemd-container。终端使用宿主 xterm.js，经 session WebSocket 接到 machinectl shell。Cube 大约 193 MB RAM，请只用 riscv64 小型镜像。',
-      host: '主机能力',
-      nspawn: 'systemd-nspawn',
-      importctl: 'importctl',
-      machinectl: 'machinectl',
-      pidNs: 'PID namespace',
-      yes: '可用',
-      no: '缺少',
-      listTitle: '已保存的机器',
+      title: '容器管理',
+      description: '管理 systemd-nspawn 容器：创建、拉取、启动、终端、网络和挂载。Cube 大约 193 MB RAM，请只用 riscv64 小型镜像。',
+      ready: '就绪',
+      missing: '缺少',
+      listTitle: '容器',
+      create: '创建容器',
+      edit: '编辑',
       name: '名称',
-      image: 'OCI 引用',
-      namePlaceholder: 'web',
-      imagePlaceholder: 'docker.io/library/alpine:latest',
-      add: '添加',
+      image: 'OCI 镜像',
+      network: '网络',
+      netHost: 'Host',
+      netForward: '端口转发',
+      ports: '端口',
+      portsHint: '例如 8080:80,443:443',
+      mounts: '存储挂载',
+      source: '主机路径',
+      target: '容器路径',
+      readOnly: '只读',
+      addMount: '添加挂载',
+      confirm: '创建',
+      save: '保存',
+      cancel: '取消',
       remove: '删除',
-      save: '保存列表',
-      refresh: '刷新状态',
-      listHost: '列出主机机器',
+      pull: '拉取',
       start: '启动',
       stop: '停止',
-      pull: '拉取',
       connect: '终端',
       disconnect: '断开',
-      termTitle: '容器终端',
-      termHint: '连接后会调用宿主打包的 xterm.js，并通过 /api/plugins/container/term 接入机器。',
-      empty: '还没有保存机器。',
+      refresh: '刷新',
+      running: '运行中',
+      stopped: '已停止',
+      empty: '还没有容器。',
       invalid: '名称须以字母或数字开头，最长 64 字符。',
       duplicate: '名称不能重复。',
       tooLarge: '列表超过 4 KiB。',
-      saved: '列表已保存。',
+      saved: '已保存。',
+      created: '容器已创建。',
       pulled: '拉取已发出。',
       pulling: '正在拉取',
       pullDone: '拉取完成',
       pullFailed: '拉取失败',
-      pullIdle: '还没有开始拉取。',
       needXterm: '宿主 UI 未提供 xterm.js，请更新 OneKVM UI。',
-      needEnabled: '请先启用扩展，终端服务才会启动。',
+      needEnabled: '请先启用扩展。',
+      termTitle: '容器终端',
+      imagePlaceholder: 'docker.io/riscv64/alpine:latest',
     },
     en: {
-      title: 'Container machines',
-      description: 'This extension loads nspawn kernel modules. OCI pulls and machine lifecycle use host systemd-container. The terminal uses the host xterm.js bundle over a session WebSocket to machinectl shell. The Cube has about 193 MB RAM — use small linux/riscv64 images only.',
-      host: 'Host capabilities',
-      nspawn: 'systemd-nspawn',
-      importctl: 'importctl',
-      machinectl: 'machinectl',
-      pidNs: 'PID namespace',
-      yes: 'available',
-      no: 'missing',
-      listTitle: 'Saved machines',
+      title: 'Container manager',
+      description: 'Create, pull, start, and attach nspawn containers, including host or port-forward networking and bind mounts. The Cube has about 193 MB RAM — use small linux/riscv64 images.',
+      ready: 'ready',
+      missing: 'missing',
+      listTitle: 'Containers',
+      create: 'Create container',
+      edit: 'Edit',
       name: 'Name',
-      image: 'OCI reference',
-      namePlaceholder: 'web',
-      imagePlaceholder: 'docker.io/library/alpine:latest',
-      add: 'Add',
+      image: 'OCI image',
+      network: 'Network',
+      netHost: 'Host',
+      netForward: 'Port forward',
+      ports: 'Ports',
+      portsHint: 'For example 8080:80,443:443',
+      mounts: 'Storage mounts',
+      source: 'Host path',
+      target: 'Container path',
+      readOnly: 'Read-only',
+      addMount: 'Add mount',
+      confirm: 'Create',
+      save: 'Save',
+      cancel: 'Cancel',
       remove: 'Remove',
-      save: 'Save list',
-      refresh: 'Refresh status',
-      listHost: 'List host machines',
+      pull: 'Pull',
       start: 'Start',
       stop: 'Stop',
-      pull: 'Pull',
       connect: 'Terminal',
       disconnect: 'Disconnect',
-      termTitle: 'Container terminal',
-      termHint: 'Connect uses the host-bundled xterm.js and /api/plugins/container/term.',
-      empty: 'No machines yet.',
+      refresh: 'Refresh',
+      running: 'Running',
+      stopped: 'Stopped',
+      empty: 'No containers yet.',
       invalid: 'Name must start with a letter or digit and be at most 64 characters.',
       duplicate: 'Names must be unique.',
       tooLarge: 'The list exceeds 4 KiB.',
-      saved: 'List saved.',
+      saved: 'Saved.',
+      created: 'Container created.',
       pulled: 'Pull requested.',
       pulling: 'Pulling',
       pullDone: 'Pull finished',
       pullFailed: 'Pull failed',
-      pullIdle: 'No pull in progress.',
       needXterm: 'The host UI does not expose xterm.js. Update OneKVM UI.',
-      needEnabled: 'Enable the extension first so the terminal service can start.',
+      needEnabled: 'Enable the extension first.',
+      termTitle: 'Container terminal',
+      imagePlaceholder: 'docker.io/riscv64/alpine:latest',
     },
   })
+
+  function parseMounts(value) {
+    if (!Array.isArray(value)) return []
+    return value.slice(0, 8).map((item) => ({
+      id: `${Date.now()}-${Math.random()}`,
+      source: typeof item?.source === 'string' ? item.source.slice(0, 256) : '',
+      target: typeof item?.target === 'string' ? item.target.slice(0, 256) : '',
+      read_only: item?.read_only === true,
+    }))
+  }
 
   function parseMachines(value) {
     try {
@@ -134,6 +166,9 @@
         id: `${Date.now()}-${index}-${Math.random()}`,
         name: typeof item?.name === 'string' ? item.name.slice(0, 64) : '',
         image: typeof item?.image === 'string' ? item.image.slice(0, 256) : '',
+        network: item?.network === 'port-forward' ? 'port-forward' : 'host',
+        ports: typeof item?.ports === 'string' ? item.ports.slice(0, 128) : '',
+        mounts: parseMounts(item?.mounts),
       }))
     } catch (_) {
       return []
@@ -141,10 +176,21 @@
   }
 
   function serialized(machines) {
-    return JSON.stringify(machines.map(({ name, image }) => ({
+    return JSON.stringify(machines.map(({ name, image, network, ports, mounts }) => ({
       name: String(name || '').trim(),
       image: String(image || '').trim(),
+      network: network === 'port-forward' ? 'port-forward' : 'host',
+      ports: String(ports || '').trim(),
+      mounts: (mounts || []).map((item) => ({
+        source: String(item.source || '').trim(),
+        target: String(item.target || '').trim(),
+        read_only: item.read_only === true,
+      })).filter((item) => item.source && item.target),
     })))
+  }
+
+  function emptyDraft() {
+    return { name: '', image: '', network: 'host', ports: '', mounts: [] }
   }
 
   function termWebSocketURL(name, cols, rows) {
@@ -157,7 +203,7 @@
   }
 
   const Page = defineComponent({
-    name: 'ContainerPage',
+    name: 'ContainerManagerPage',
     props: { host: { type: Object, required: true } },
     setup(props) {
       const initial = String(props.host.extension.value.settings.machines_json || '[]')
@@ -167,12 +213,19 @@
       const busy = ref('')
       const error = ref('')
       const hostStatus = ref(null)
-      const hostList = ref('')
-      const pull = ref(null)
+      const running = ref([])
+      const pulls = ref([])
+      const editorOpen = ref(false)
+      const editorMode = ref('create')
+      const editor = ref(emptyDraft())
       const termHost = ref(null)
       const termName = ref('')
       const connecting = ref(false)
       const message = useMessage()
+      const networkOptions = [
+        { label: labels.netHost, value: 'host' },
+        { label: labels.netForward, value: 'port-forward' },
+      ]
       const duplicates = computed(() => {
         const seen = new Set()
         const duplicate = new Set()
@@ -186,9 +239,17 @@
       })
       const tooLarge = computed(() => new TextEncoder().encode(serialized(machines.value)).byteLength > 4096)
       const valid = computed(() => !tooLarge.value && machines.value.length <= 16 && duplicates.value.size === 0 &&
-        machines.value.every((item) => namePattern.test(item.name.trim()) && item.image.trim().length > 0 && item.image.trim().length <= 256))
+        machines.value.every((item) => namePattern.test(item.name.trim()) && item.image.trim().length > 0 && item.image.trim().length <= 256 &&
+          item.mounts.every((mount) => pathPattern.test(mount.source.trim()) && pathPattern.test(mount.target.trim()))))
       const dirty = computed(() => serialized(machines.value) !== saved.value)
       const enabled = computed(() => props.host.extension.value.enabled === true)
+      const editorValid = computed(() => {
+        const draft = editor.value
+        const name = draft.name.trim()
+        if (!namePattern.test(name) || draft.image.trim().length < 1) return false
+        if (editorMode.value === 'create' && machines.value.some((item) => item.name.trim() === name)) return false
+        return draft.mounts.every((mount) => pathPattern.test(String(mount.source || '').trim()) && pathPattern.test(String(mount.target || '').trim()))
+      })
       const unregister = props.host.registerSettings({
         dirty,
         valid,
@@ -207,6 +268,7 @@
       let resizeObserver = null
       let dataDisposable = null
       let resizeDisposable = null
+      let pullTimer = null
 
       function closeTerminal() {
         dataDisposable?.dispose()
@@ -222,12 +284,153 @@
         fitAddon = null
         termName.value = ''
       }
-
       function sendResize() {
         if (!socket || socket.readyState !== WebSocket.OPEN || !terminal) return
         socket.send(JSON.stringify({ cols: terminal.cols, rows: terminal.rows }))
       }
+      function pullActive(value) {
+        return value && (value.state === 'running' || value.state === 'queued')
+      }
+      function stopPullPoll() {
+        if (pullTimer === null) return
+        window.clearInterval(pullTimer)
+        pullTimer = null
+      }
+      function startPullPoll() {
+        if (pullTimer !== null) return
+        pullTimer = window.setInterval(() => { void refreshPulls() }, 1000)
+      }
+      function pullStatus(item) {
+        const name = item.name.trim()
+        return pulls.value.find((entry) => entry.name === name) || null
+      }
+      function isRunning(item) {
+        const name = item.name.trim()
+        return running.value.some((entry) => entry.name === name)
+      }
+      function pullLabel(current) {
+        if (!current || current.state === 'idle') return ''
+        if (current.state === 'done') return labels.pullDone
+        if (current.state === 'failed') return `${labels.pullFailed}${current.detail ? `：${current.detail}` : ''}`
+        const percent = Number.isFinite(current.percent) ? ` ${current.percent}%` : ''
+        return `${labels.pulling}${percent}${current.detail ? ` · ${current.detail}` : ''}`
+      }
+      function pullBarStatus(current) {
+        if (current.state === 'failed') return 'error'
+        if (current.state === 'done') return 'success'
+        return 'default'
+      }
 
+      async function persist() {
+        if (!valid.value) return false
+        saving.value = true
+        try {
+          await props.host.saveSettings()
+          saved.value = serialized(machines.value)
+          return true
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
+          return false
+        } finally {
+          saving.value = false
+        }
+      }
+      async function refreshStatus() {
+        try {
+          hostStatus.value = await props.host.invoke('status', {})
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
+        }
+      }
+      async function refreshRunning() {
+        try {
+          const result = await props.host.invoke('list', {})
+          running.value = Array.isArray(result?.machines) ? result.machines : []
+        } catch (_) {
+          running.value = []
+        }
+      }
+      async function refreshPulls() {
+        try {
+          const result = await props.host.invoke('progress', {})
+          pulls.value = Array.isArray(result?.pulls) ? result.pulls : []
+          if (pulls.value.some(pullActive)) startPullPoll()
+          else stopPullPoll()
+        } catch (_) {
+          stopPullPoll()
+        }
+      }
+      async function refreshAll() {
+        await Promise.all([refreshStatus(), refreshRunning(), refreshPulls()])
+      }
+
+      function openCreate() {
+        editorMode.value = 'create'
+        editor.value = emptyDraft()
+        editorOpen.value = true
+      }
+      function openEdit(item) {
+        editorMode.value = 'edit'
+        editor.value = {
+          id: item.id,
+          name: item.name,
+          image: item.image,
+          network: item.network,
+          ports: item.ports,
+          mounts: item.mounts.map((mount) => ({ ...mount })),
+        }
+        editorOpen.value = true
+      }
+      function addMount() {
+        if (editor.value.mounts.length >= 8) return
+        editor.value.mounts.push({ id: `${Date.now()}-${Math.random()}`, source: '', target: '', read_only: false })
+      }
+      async function commitEditor() {
+        if (!editorValid.value) return
+        const draft = {
+          id: editor.value.id || `${Date.now()}-${Math.random()}`,
+          name: editor.value.name.trim(),
+          image: editor.value.image.trim(),
+          network: editor.value.network === 'port-forward' ? 'port-forward' : 'host',
+          ports: editor.value.ports.trim(),
+          mounts: editor.value.mounts,
+        }
+        if (editorMode.value === 'create') machines.value.push(draft)
+        else machines.value = machines.value.map((item) => item.id === draft.id ? draft : item)
+        editorOpen.value = false
+        if (await persist()) message.success(editorMode.value === 'create' ? labels.created : labels.saved)
+      }
+      async function remove(id) {
+        machines.value = machines.value.filter((item) => item.id !== id)
+        await persist()
+      }
+      async function invoke(method, item) {
+        const name = item.name.trim()
+        const image = item.image.trim()
+        if (!namePattern.test(name) || busy.value) return
+        if (!enabled.value) {
+          error.value = labels.needEnabled
+          return
+        }
+        busy.value = `${method}-${item.id}`
+        error.value = ''
+        try {
+          if (dirty.value && !(await persist())) return
+          const payload = method === 'pull' ? { name, image } : { name }
+          const result = await props.host.invoke(method, payload)
+          if (result && result.ok === false && result.error) error.value = result.error
+          else if (method === 'pull') {
+            pulls.value = [...pulls.value.filter((entry) => entry.name !== name), { name, image, state: 'queued', percent: 0, detail: labels.pulled }]
+            startPullPoll()
+            message.success(labels.pulled)
+          }
+          await refreshRunning()
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
+        } finally {
+          busy.value = ''
+        }
+      }
       async function connectTerminal(item) {
         const name = item.name.trim()
         if (!namePattern.test(name) || connecting.value) return
@@ -252,43 +455,27 @@
             fontSize: 12,
             lineHeight: 1.4,
             scrollback: 1000,
-            theme: {
-              background: '#11161a',
-              foreground: '#c5ced5',
-              cursor: '#42d2a4',
-              selectionBackground: '#345d55',
-            },
+            theme: { background: '#11161a', foreground: '#c5ced5', cursor: '#42d2a4', selectionBackground: '#345d55' },
           })
           fitAddon = new FitAddon()
           terminal.loadAddon(fitAddon)
           terminal.open(termHost.value)
           fitAddon.fit()
-          const url = termWebSocketURL(name, terminal.cols || 80, terminal.rows || 24)
-          socket = new WebSocket(url)
+          socket = new WebSocket(termWebSocketURL(name, terminal.cols || 80, terminal.rows || 24))
           socket.binaryType = 'arraybuffer'
-          socket.addEventListener('open', () => {
-            sendResize()
-            termName.value = name
-          })
+          socket.addEventListener('open', () => { sendResize(); termName.value = name })
           socket.addEventListener('message', (event) => {
             if (!terminal) return
             if (typeof event.data === 'string') terminal.write(event.data)
             else terminal.write(new Uint8Array(event.data))
           })
-          socket.addEventListener('error', () => {
-            error.value = 'terminal websocket failed'
-          })
-          socket.addEventListener('close', () => {
-            if (termName.value === name) termName.value = ''
-          })
+          socket.addEventListener('error', () => { error.value = 'terminal websocket failed' })
+          socket.addEventListener('close', () => { if (termName.value === name) termName.value = '' })
           dataDisposable = terminal.onData((data) => {
             if (socket?.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data))
           })
           resizeDisposable = terminal.onResize(() => sendResize())
-          resizeObserver = new ResizeObserver(() => {
-            fitAddon?.fit()
-            sendResize()
-          })
+          resizeObserver = new ResizeObserver(() => { fitAddon?.fit(); sendResize() })
           resizeObserver.observe(termHost.value)
         } catch (reason) {
           closeTerminal()
@@ -298,58 +485,7 @@
         }
       }
 
-      async function refreshStatus() {
-        try {
-          hostStatus.value = await props.host.invoke('status', {})
-        } catch (reason) {
-          error.value = reason instanceof Error ? reason.message : String(reason)
-        }
-      }
-      let pullTimer = null
-      function pullActive(value) {
-        return value && (value.state === 'running' || value.state === 'queued')
-      }
-      function stopPullPoll() {
-        if (pullTimer === null) return
-        window.clearInterval(pullTimer)
-        pullTimer = null
-      }
-      async function refreshPull() {
-        try {
-          const result = await props.host.invoke('progress', {})
-          if (result && result.ok !== false) pull.value = result
-          if (pullActive(pull.value)) startPullPoll()
-          else stopPullPoll()
-        } catch (_) {
-          stopPullPoll()
-        }
-      }
-      function startPullPoll() {
-        if (pullTimer !== null) return
-        pullTimer = window.setInterval(() => { void refreshPull() }, 1000)
-      }
-      function pullStatus(item) {
-        const current = pull.value
-        if (!current || current.name !== item.name.trim()) return null
-        return current
-      }
-      function pullLabel(current) {
-        if (!current || current.state === 'idle') return ''
-        if (current.state === 'done') return labels.pullDone
-        if (current.state === 'failed') return `${labels.pullFailed}${current.detail ? `：${current.detail}` : ''}`
-        const percent = Number.isFinite(current.percent) ? ` ${current.percent}%` : ''
-        return `${labels.pulling}${percent}${current.detail ? ` · ${current.detail}` : ''}`
-      }
-      function pullBarStatus(current) {
-        if (current.state === 'failed') return 'error'
-        if (current.state === 'done') return 'success'
-        return 'default'
-      }
-
-      onMounted(() => {
-        void refreshStatus()
-        void refreshPull()
-      })
+      onMounted(refreshAll)
       watch(enabled, (value) => { if (!value) closeTerminal() })
       onBeforeUnmount(() => {
         unregister()
@@ -357,151 +493,107 @@
         stopPullPoll()
       })
 
-      function flag(value) {
-        return value ? labels.yes : labels.no
+      function capability(ok, label) {
+        return h(NTag, { size: 'small', type: ok ? 'success' : 'warning' }, { default: () => `${label}: ${ok ? labels.ready : labels.missing}` })
+      }
+      function field(label, control) {
+        return h('label', { class: 'cm-field' }, [h('span', label), control])
       }
 
-      function add() {
-        if (machines.value.length >= 16) return
-        machines.value.push({ id: `${Date.now()}-${Math.random()}`, name: '', image: '' })
-      }
-      function remove(id) {
-        machines.value = machines.value.filter((item) => item.id !== id)
-      }
-      async function saveList() {
-        if (!valid.value || saving.value || busy.value) return
-        saving.value = true
-        error.value = ''
-        try {
-          await props.host.saveSettings()
-          saved.value = serialized(machines.value)
-          message.success(labels.saved)
-        } catch (reason) {
-          error.value = reason instanceof Error ? reason.message : String(reason)
-        } finally {
-          saving.value = false
-        }
-      }
-      async function invoke(method, item) {
-        const name = item.name.trim()
-        const image = item.image.trim()
-        if (!namePattern.test(name) || busy.value) return
-        busy.value = `${method}-${item.id}`
-        error.value = ''
-        try {
-          const payload = method === 'pull' ? { name, image } : { name }
-          const result = await props.host.invoke(method, payload)
-          if (result && result.ok === false && result.error) {
-            error.value = result.error
-          } else if (method === 'pull') {
-            pull.value = { name, image, state: 'queued', percent: 0, detail: labels.pulled }
-            startPullPoll()
-            void refreshPull()
-            message.success(labels.pulled)
-          }
-        } catch (reason) {
-          error.value = reason instanceof Error ? reason.message : String(reason)
-        } finally {
-          busy.value = ''
-        }
-      }
-      async function listHost() {
-        busy.value = 'list'
-        error.value = ''
-        try {
-          const result = await props.host.invoke('list', {})
-          if (result && result.ok === false) {
-            error.value = result.error || labels.no
-            hostList.value = ''
-          } else {
-            hostList.value = result?.machines || ''
-          }
-        } catch (reason) {
-          error.value = reason instanceof Error ? reason.message : String(reason)
-        } finally {
-          busy.value = ''
-        }
-      }
-
-      return () => h('section', { class: 'container-page' }, [
-        h('h2', labels.title),
-        h('p', { class: 'container-description' }, labels.description),
-        error.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => error.value }) : null,
-        tooLarge.value ? h(NAlert, { type: 'warning', showIcon: false }, { default: () => labels.tooLarge }) : null,
-        h('article', [
-          h('strong', labels.host),
-          h(NSpace, { size: 'small', style: { marginTop: '8px' } }, {
+      return () => h('section', { class: 'cm-page' }, [
+        h('header', { class: 'cm-header' }, [
+          h('div', [
+            h('h2', labels.title),
+            h('p', { class: 'cm-copy' }, labels.description),
+          ]),
+          h(NSpace, { size: 'small' }, {
             default: () => [
-              h(NButton, { size: 'small', onClick: refreshStatus }, { default: () => labels.refresh }),
-              h(NButton, { size: 'small', onClick: listHost, loading: busy.value === 'list' }, { default: () => labels.listHost }),
+              h(NButton, { size: 'small', onClick: refreshAll }, { default: () => labels.refresh }),
+              h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 }, { default: () => labels.create }),
             ],
           }),
-          hostStatus.value ? h('ul', [
-            h('li', `${labels.nspawn}: ${flag(hostStatus.value.nspawn)}`),
-            h('li', `${labels.importctl}: ${flag(hostStatus.value.importctl)}`),
-            h('li', `${labels.machinectl}: ${flag(hostStatus.value.machinectl)}`),
-            h('li', `${labels.pidNs}: ${flag(hostStatus.value.pid_ns)}`),
-          ]) : null,
-          hostList.value ? h('pre', { class: 'container-host-list' }, hostList.value) : null,
         ]),
-        h('article', { class: 'container-list' }, [
+        error.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => error.value }) : null,
+        tooLarge.value ? h(NAlert, { type: 'warning', showIcon: false }, { default: () => labels.tooLarge }) : null,
+        hostStatus.value ? h(NSpace, { size: 'small', class: 'cm-caps' }, {
+          default: () => [
+            capability(hostStatus.value.nspawn, labels.nspawn || 'nspawn'),
+            capability(hostStatus.value.importctl, 'importctl'),
+            capability(hostStatus.value.machinectl, 'machinectl'),
+            capability(hostStatus.value.pid_ns, 'PID ns'),
+          ],
+        }) : null,
+        h('article', { class: 'cm-list' }, [
           h('strong', labels.listTitle),
-          machines.value.length === 0 ? h('p', labels.empty) : machines.value.map((item) =>
-            h('div', { key: item.id, class: 'container-machine' }, [
-              h(NInput, {
-                value: item.name,
-                maxlength: 64,
-                placeholder: labels.namePlaceholder,
-                status: item.name && !namePattern.test(item.name.trim()) ? 'error' : undefined,
-                'onUpdate:value': (value) => { item.name = value },
-              }),
-              h(NInput, {
-                value: item.image,
-                maxlength: 256,
-                placeholder: labels.imagePlaceholder,
-                'onUpdate:value': (value) => { item.image = value },
-              }),
-              h(NSpace, { size: 'small' }, {
+          machines.value.length === 0 ? h('p', { class: 'cm-copy' }, labels.empty) : machines.value.map((item) => {
+            const pull = pullStatus(item)
+            const live = isRunning(item)
+            return h('div', { key: item.id, class: 'cm-card' }, [
+              h('div', { class: 'cm-card-head' }, [
+                h('div', [
+                  h('div', { class: 'cm-name' }, item.name || labels.name),
+                  h('code', item.image || labels.imagePlaceholder),
+                  h('div', { class: 'cm-meta' }, [
+                    item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
+                    item.mounts.length ? ` · ${item.mounts.length} ${labels.mounts}` : '',
+                  ].join('')),
+                ]),
+                h(NTag, { size: 'small', type: live ? 'success' : 'default' }, { default: () => live ? labels.running : labels.stopped }),
+              ]),
+              h(NSpace, { size: 'small', wrap: true }, {
                 default: () => [
-                  h(NButton, { size: 'small', onClick: () => invoke('pull', item), loading: busy.value === `pull-${item.id}` || pullActive(pullStatus(item)) }, { default: () => labels.pull }),
+                  h(NButton, { size: 'small', onClick: () => invoke('pull', item), loading: busy.value === `pull-${item.id}` || pullActive(pull) }, { default: () => labels.pull }),
                   h(NButton, { size: 'small', onClick: () => invoke('start', item), loading: busy.value === `start-${item.id}` }, { default: () => labels.start }),
                   h(NButton, { size: 'small', onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.id}` }, { default: () => labels.stop }),
-                  h(NButton, {
-                    size: 'small',
-                    type: termName.value === item.name.trim() ? 'primary' : 'default',
-                    loading: connecting.value && termName.value === item.name.trim(),
-                    onClick: () => connectTerminal(item),
-                  }, { default: () => labels.connect }),
+                  h(NButton, { size: 'small', type: termName.value === item.name.trim() ? 'primary' : 'default', loading: connecting.value && termName.value === item.name.trim(), onClick: () => connectTerminal(item) }, { default: () => labels.connect }),
+                  h(NButton, { size: 'small', onClick: () => openEdit(item) }, { default: () => labels.edit }),
                   h(NButton, { size: 'small', type: 'error', ghost: true, onClick: () => remove(item.id) }, { default: () => labels.remove }),
                 ],
               }),
-              pullStatus(item) && pullStatus(item).state !== 'idle' ? h('div', { class: 'container-pull' }, [
-                h(NProgress, {
-                  percentage: Math.max(0, Math.min(100, Number(pullStatus(item).percent) || 0)),
-                  processing: pullActive(pullStatus(item)),
-                  status: pullBarStatus(pullStatus(item)),
-                  showIndicator: true,
-                }),
-                h('small', pullLabel(pullStatus(item))),
+              pull && pull.state !== 'idle' ? h('div', { class: 'cm-pull' }, [
+                h(NProgress, { percentage: Math.max(0, Math.min(100, Number(pull.percent) || 0)), processing: pullActive(pull), status: pullBarStatus(pull), showIndicator: true }),
+                h('small', pullLabel(pull)),
               ]) : null,
-            ]),
-          ),
-          duplicates.value.size ? h(NAlert, { type: 'error', showIcon: false, style: { marginTop: '8px' } }, { default: () => labels.duplicate }) : null,
-          h(NSpace, { size: 'small', style: { marginTop: '12px' } }, {
-            default: () => [
-              h(NButton, { onClick: add, disabled: machines.value.length >= 16 }, { default: () => labels.add }),
-              h(NButton, { type: 'primary', onClick: saveList, disabled: !valid.value || !dirty.value, loading: saving.value }, { default: () => labels.save }),
-            ],
+            ])
           }),
         ]),
-        h('article', { class: 'container-term' }, [
+        h('article', { class: 'cm-term' }, [
           h('header', [
             h('strong', labels.termTitle),
-            termName.value ? h(NButton, { size: 'small', onClick: closeTerminal }, { default: () => labels.disconnect }) : null,
+            termName.value ? h(NButton, { size: 'small', onClick: closeTerminal }, { default: () => `${labels.disconnect} ${termName.value}` }) : null,
           ]),
-          h('p', { class: 'container-description' }, labels.termHint),
-          h('div', { class: 'container-term-host', ref: termHost }),
+          h('div', { class: 'cm-term-host', ref: termHost }),
         ]),
+        h(NModal, {
+          show: editorOpen.value,
+          'onUpdate:show': (value) => { editorOpen.value = value },
+          preset: 'card',
+          title: editorMode.value === 'create' ? labels.create : labels.edit,
+          style: { width: 'min(560px, 92vw)' },
+        }, {
+          default: () => h('div', { class: 'cm-editor' }, [
+            field(labels.name, h(NInput, { value: editor.value.name, maxlength: 64, placeholder: 'web', 'onUpdate:value': (value) => { editor.value.name = value } })),
+            field(labels.image, h(NInput, { value: editor.value.image, maxlength: 256, placeholder: labels.imagePlaceholder, 'onUpdate:value': (value) => { editor.value.image = value } })),
+            field(labels.network, h(NSelect, { value: editor.value.network, options: networkOptions, 'onUpdate:value': (value) => { editor.value.network = value } })),
+            editor.value.network === 'port-forward' ? field(labels.ports, h(NInput, { value: editor.value.ports, maxlength: 128, placeholder: labels.portsHint, 'onUpdate:value': (value) => { editor.value.ports = value } })) : null,
+            h('div', { class: 'cm-field' }, [
+              h('span', labels.mounts),
+              editor.value.mounts.map((mount) => h('div', { key: mount.id, class: 'cm-mount' }, [
+                h(NInput, { value: mount.source, maxlength: 256, placeholder: labels.source, 'onUpdate:value': (value) => { mount.source = value } }),
+                h(NInput, { value: mount.target, maxlength: 256, placeholder: labels.target, 'onUpdate:value': (value) => { mount.target = value } }),
+                h(NCheckbox, { checked: mount.read_only, 'onUpdate:checked': (value) => { mount.read_only = value } }, { default: () => labels.readOnly }),
+                h(NButton, { size: 'tiny', quaternary: true, onClick: () => { editor.value.mounts = editor.value.mounts.filter((item) => item.id !== mount.id) } }, { default: () => labels.remove }),
+              ])),
+              h(NButton, { size: 'small', dashed: true, disabled: editor.value.mounts.length >= 8, onClick: addMount }, { default: () => labels.addMount }),
+            ]),
+            h(NSpace, { justify: 'end' }, {
+              default: () => [
+                h(NButton, { onClick: () => { editorOpen.value = false } }, { default: () => labels.cancel }),
+                h(NButton, { type: 'primary', disabled: !editorValid.value, loading: saving.value, onClick: commitEditor }, { default: () => editorMode.value === 'create' ? labels.confirm : labels.save }),
+              ],
+            }),
+          ]),
+        }),
       ])
     },
   })
@@ -510,17 +602,25 @@
     apiVersion: 1,
     component: Page,
     styles: [`
-      .container-page { display: grid; gap: 14px; }
-      .container-page h2 { margin: 0; font-size: 18px; }
-      .container-description { margin: 0; color: var(--n-text-color-3, #888); }
-      .container-list { margin-top: 4px; }
-      .container-machine { display: grid; gap: 8px; margin-top: 12px; }
-      .container-pull { display: grid; gap: 4px; }
-      .container-pull small { color: var(--n-text-color-3, #888); overflow-wrap: anywhere; }
-      .container-host-list { white-space: pre-wrap; font-size: 12px; }
-      .container-term header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-      .container-term-host { height: 280px; padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
-      .container-term-host .xterm { height: 100%; }
+      .cm-page { display: grid; gap: 16px; }
+      .cm-header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+      .cm-header h2 { margin: 0; font-size: 20px; }
+      .cm-copy { margin: 6px 0 0; color: var(--n-text-color-3, #888); }
+      .cm-list { display: grid; gap: 10px; }
+      .cm-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--n-border-color, #444); border-radius: 8px; }
+      .cm-card-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
+      .cm-name { font-weight: 650; }
+      .cm-card code { display: block; margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; }
+      .cm-meta { margin-top: 4px; font-size: 12px; color: var(--n-text-color-3, #888); }
+      .cm-pull { display: grid; gap: 4px; }
+      .cm-pull small { color: var(--n-text-color-3, #888); overflow-wrap: anywhere; }
+      .cm-term header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+      .cm-term-host { height: 280px; padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
+      .cm-term-host .xterm { height: 100%; }
+      .cm-editor { display: grid; gap: 12px; }
+      .cm-field { display: grid; gap: 6px; }
+      .cm-field > span { font-size: 13px; font-weight: 600; }
+      .cm-mount { display: grid; gap: 6px; }
     `],
   })
 })()

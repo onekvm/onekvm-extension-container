@@ -18,10 +18,13 @@ printf '%s' '{"event":"invoke","extension_id":"container","method":"status"}' |
   "$build/onekvm-container" --controller | grep -q '"term":"/api/plugins/container/term"'
 
 printf '%s' '{"event":"invoke","extension_id":"container","method":"pull","request":{"name":"web","image":"docker.io/library/alpine:latest"}}' |
-  "$build/onekvm-container" --controller | grep -q '"queued":true'
+  "$build/onekvm-container" --controller | grep -q '"name":"pull_web"'
 
 ONEKVM_EXTENSION_DATA="$build" printf '%s' '{"event":"invoke","extension_id":"container","method":"progress"}' |
-  "$build/onekvm-container" --controller | grep -q '"state":"idle"'
+  "$build/onekvm-container" --controller | grep -q '"pulls":\[\]'
+
+printf '%s' '{"event":"invoke","extension_id":"container","method":"list"}' |
+  "$build/onekvm-container" --controller | grep -q '"machines":\['
 
 if printf '%s' '{"event":"invoke","extension_id":"container","method":"start","request":{"name":"bad name"}}' |
     "$build/onekvm-container" --controller; then
