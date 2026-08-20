@@ -744,7 +744,9 @@
             }),
             h(NTabPane, { name: 'images', tab: labels.imagesTitle }, {
               default: () => h('article', { class: 'cm-list' }, [
-                h(NButton, { size: 'small', dashed: true, disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
+                h('header', { class: 'cm-tab-actions' }, [
+                  h(NButton, { type: 'primary', disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
+                ]),
                 images.value.length === 0 && !pulls.value.some(pullActive)
                   ? h(NEmpty, { description: labels.emptyImages })
                   : null,
@@ -915,6 +917,7 @@
       .cm-header h2 { margin: 0; font-size: 20px; }
       .cm-copy { margin: 6px 0 0; color: var(--n-text-color-3, #888); }
       .cm-list { display: grid; gap: 10px; padding-top: 8px; }
+      .cm-tab-actions { display: flex; justify-content: flex-end; }
       .cm-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--n-border-color, #444); border-radius: 8px; }
       .cm-card-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
       .cm-name { font-weight: 650; }
