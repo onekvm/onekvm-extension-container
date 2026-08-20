@@ -5,7 +5,7 @@
     NAlert, NButton, NCheckbox, NEmpty, NInput, NModal, NProgress, NSelect, NSpace, NTag,
     useDialog, useMessage,
   } = runtime.naive
-  const namePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+  const namePattern = /^[a-z0-9][a-z0-9_-]{0,63}$/
   const pathPattern = /^\/(?!.*\.\.)[^\s\\"]{1,255}$/
   const labels = runtime.i18n.createMessages({
     'zh-TW': {
@@ -45,7 +45,7 @@
       stopped: '已停止',
       notPulled: '未拉取',
       empty: '尚未建立容器。',
-      invalid: '名稱須為字母或數字開頭，最長 64 字元。',
+      invalid: '名稱須為小寫字母或數字開頭，最長 64 字元。',
       created: '容器已建立。',
       updated: '容器已更新。',
       removed: '容器已刪除。',
@@ -95,7 +95,7 @@
       stopped: '已停止',
       notPulled: '未拉取',
       empty: '还没有容器。',
-      invalid: '名称须以字母或数字开头，最长 64 字符。',
+      invalid: '名称须以小写字母或数字开头，最长 64 字符。',
       created: '容器已创建。',
       updated: '容器已更新。',
       removed: '容器已删除。',
@@ -145,7 +145,7 @@
       stopped: 'Stopped',
       notPulled: 'Not pulled',
       empty: 'No containers yet.',
-      invalid: 'Name must start with a letter or digit and be at most 64 characters.',
+      invalid: 'Name must start with a lowercase letter or digit and be at most 64 characters.',
       created: 'Container created.',
       updated: 'Container updated.',
       removed: 'Container removed.',
@@ -383,6 +383,7 @@
             error.value = result.error
             return
           }
+          if (result && result.warning) error.value = result.warning
           editorOpen.value = false
           if (creating && payload.pull) {
             pulls.value = [...pulls.value.filter((entry) => entry.name !== payload.name), {
@@ -444,12 +445,15 @@
           const payload = method === 'pull' ? { name, image: item.image.trim() } : { name }
           const result = await props.host.invoke(method, payload)
           if (result && result.ok === false && result.error) error.value = result.error
-          else if (method === 'pull') {
-            pulls.value = [...pulls.value.filter((entry) => entry.name !== name), {
-              name, image: item.image, state: 'queued', percent: 0, detail: labels.pulled,
-            }]
-            startPullPoll()
-            message.success(labels.pulled)
+          else {
+            if (result && result.warning) error.value = result.warning
+            if (method === 'pull') {
+              pulls.value = [...pulls.value.filter((entry) => entry.name !== name), {
+                name, image: item.image, state: 'queued', percent: 0, detail: labels.pulled,
+              }]
+              startPullPoll()
+              message.success(labels.pulled)
+            }
           }
           await refreshMachines()
         } catch (reason) {

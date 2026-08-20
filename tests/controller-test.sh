@@ -32,6 +32,12 @@ if printf '%s' '{"event":"invoke","extension_id":"container","method":"start","r
   exit 1
 fi
 
+if printf '%s' '{"event":"invoke","extension_id":"container","method":"create","request":{"name":"Web","image":"docker.io/library/alpine:latest","network":"host","pull":false}}' |
+    "$build/onekvm-container" --controller; then
+  echo "uppercase machine name was accepted" >&2
+  exit 1
+fi
+
 data="$build/data"
 mkdir -p "$data"
 export ONEKVM_EXTENSION_DATA="$data"
@@ -39,7 +45,25 @@ export ONEKVM_EXTENSION_DATA="$data"
 create=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"create","request":{"name":"web","image":"docker.io/library/alpine:latest","network":"host","ports":"","mounts":[],"pull":false}}' |
   "$build/onekvm-container" --controller)
 printf '%s' "$create" | grep -q '"ok":true'
+printf '%s' "$create" | grep -q '"nspawn_applied":false'
 test -f "$data/machines/web.json"
+
+if printf '%s' '{"event":"invoke","extension_id":"container","method":"create","request":{"name":"badmount","image":"docker.io/library/alpine:latest","network":"host","mounts":[{"source":"/tmp/../etc","target":"/data"}],"pull":false}}' |
+    ONEKVM_EXTENSION_DATA="$data" "$build/onekvm-container" --controller; then
+  echo "parent-directory bind mount was accepted" >&2
+  exit 1
+fi
+
+queued=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"pull","request":{"name":"web-1","image":"docker.io/library/alpine:latest"}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$queued" | grep -q '"name":"pull_web_1"'
+printf '%s' "$queued" | grep -qv 'remove_all'
+
+removed_pull=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"remove","request":{"name":"web-1","purge":true}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$removed_pull" | grep -q '"type":"remove"'
+printf '%s' "$removed_pull" | grep -q '"name":"pull_web_1"'
+printf '%s' "$removed_pull" | grep -qv 'remove_all'
 
 listed=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"list"}' |
   "$build/onekvm-container" --controller)

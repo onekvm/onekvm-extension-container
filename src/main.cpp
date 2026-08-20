@@ -374,10 +374,12 @@ bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
 bool ValidMachineName(std::string_view name) {
   if (name.empty() || name.size() > 64)
     return false;
-  if (!std::isalnum(static_cast<unsigned char>(name[0])))
+  const unsigned char first = static_cast<unsigned char>(name[0]);
+  if (!std::islower(first) && !std::isdigit(first))
     return false;
   for (const unsigned char character : name) {
-    if (!std::isalnum(character) && character != '-' && character != '_')
+    if (!std::islower(character) && !std::isdigit(character) &&
+        character != '-' && character != '_')
       return false;
   }
   return true;
@@ -460,14 +462,19 @@ bool EnsureDirectory(const std::string &path) {
 
 std::string PullInstanceName(std::string_view name) {
   std::string id = "pull_";
-  for (const unsigned char character : name) {
+  for (unsigned char character : name) {
     if (character == '-')
-      id.push_back('_');
-    else
-      id.push_back(static_cast<char>(character));
+      character = '_';
+    else if (std::isupper(character))
+      character = static_cast<unsigned char>(std::tolower(character));
+    if (!std::islower(character) && !std::isdigit(character) && character != '_')
+      continue;
+    id.push_back(static_cast<char>(character));
   }
   if (id.size() > 63)
     id.resize(63);
+  if (id == "pull_")
+    id = "pull_machine";
   return id;
 }
 
@@ -604,6 +611,8 @@ bool ValidAbsPath(std::string_view path) {
     return false;
   if (path.find("..") != std::string_view::npos)
     return false;
+  if (path.find(':') != std::string_view::npos)
+    return false;
   for (const unsigned char character : path) {
     if (character < 0x20 || character == '\\' || character == '"')
       return false;
@@ -662,6 +671,9 @@ struct MachineSpec {
   std::vector<MachineMount> mounts;
 };
 
+bool ValidSpec(const MachineSpec &spec, std::string &error);
+bool NspawnPathApplied(const std::string &path);
+
 MachineSpec ParseMachineObject(std::string_view object) {
   MachineSpec spec;
   ObjectString(object, "name", spec.name);
@@ -684,6 +696,32 @@ MachineSpec ParseMachineObject(std::string_view object) {
     }
   }
   return spec;
+}
+
+bool ParseSpec(std::string_view object, MachineSpec &spec, std::string &error) {
+  spec = ParseMachineObject(object);
+  std::string_view mounts;
+  if (FindObjectMember(object, "mounts", mounts)) {
+    spec.mounts.clear();
+    for (const std::string_view item : JsonArrayObjects(mounts)) {
+      MachineMount mount;
+      ObjectString(item, "source", mount.source);
+      ObjectString(item, "target", mount.target);
+      ObjectBool(item, "read_only", mount.read_only);
+      if (mount.source.empty() && mount.target.empty())
+        continue;
+      if (!ValidAbsPath(mount.source) || !ValidAbsPath(mount.target)) {
+        error = "bind mounts must be absolute paths without '..' or ':'";
+        return false;
+      }
+      if (spec.mounts.size() >= 8) {
+        error = "at most 8 bind mounts are allowed";
+        return false;
+      }
+      spec.mounts.push_back(mount);
+    }
+  }
+  return ValidSpec(spec, error);
 }
 
 std::string SerializeSpec(const MachineSpec &spec) {
@@ -796,7 +834,7 @@ bool ValidPorts(std::string_view ports) {
 
 bool ValidSpec(const MachineSpec &spec, std::string &error) {
   if (!ValidMachineName(spec.name)) {
-    error = "machine name must be 1-64 letters, digits, '-' or '_'";
+    error = "machine name must be 1-64 lowercase letters, digits, '-' or '_'";
     return false;
   }
   if (!ValidImageRef(spec.image)) {
@@ -909,15 +947,37 @@ bool ImagePresent(const std::string &name, const std::set<std::string> &images) 
          PathExists("/var/lib/machines/" + name + ".tar");
 }
 
-void PrintQueuePull(const MachineSpec &spec) {
+std::string NspawnWarning(const std::string &nspawn_path) {
+  if (NspawnPathApplied(nspawn_path))
+    return {};
+  return "nspawn settings were saved in extension data; systemd ignores host/"
+         "port-forward/mounts until a drop-in can be written to "
+         "/etc/systemd/nspawn";
+}
+
+std::string MachineResponseJSON(const std::string &name,
+                                const std::string &nspawn_path, bool queued) {
+  const std::string warning = NspawnWarning(nspawn_path);
+  std::ostringstream body;
+  body << "{\"ok\":true,\"name\":\"" << JSONEscape(name) << "\",\"nspawn\":\""
+       << JSONEscape(nspawn_path)
+       << "\",\"nspawn_applied\":" << (NspawnPathApplied(nspawn_path) ? "true" : "false");
+  if (queued)
+    body << ",\"queued\":true";
+  if (!warning.empty())
+    body << ",\"warning\":\"" << JSONEscape(warning) << '"';
+  body << '}';
+  return body.str();
+}
+
+void PrintQueuePull(const MachineSpec &spec, const std::string &nspawn_path) {
   WritePullState(spec.name, spec.image, "queued", 0, "queued");
   std::cout << "{\"actions\":[{\"type\":\"ensure\",\"name\":\""
             << PullInstanceName(spec.name)
             << "\",\"command\":[\"bin/onekvm-container\",\"--pull\",\""
             << JSONEscape(spec.name) << "\",\"" << JSONEscape(spec.image)
-            << "\"],\"restart\":\"no\"}],\"response\":{\"ok\":true,"
-               "\"queued\":true,\"name\":\""
-            << JSONEscape(spec.name) << "\"}}";
+            << "\"],\"restart\":\"no\"}],\"response\":"
+            << MachineResponseJSON(spec.name, nspawn_path, true) << '}';
 }
 
 std::string WriteNspawnFile(const MachineSpec &spec) {
@@ -972,11 +1032,16 @@ std::string WriteNspawnFile(const MachineSpec &spec) {
       continue;
     }
     written = path;
-    if (path.rfind("/etc/systemd/nspawn/", 0) == 0 ||
-        path.rfind("/var/lib/machines/", 0) == 0)
+    if (NspawnPathApplied(path))
       break;
   }
   return written;
+}
+
+bool NspawnPathApplied(const std::string &path) {
+  return path.rfind("/etc/systemd/nspawn/", 0) == 0 ||
+         path.rfind("/run/systemd/nspawn/", 0) == 0 ||
+         path.rfind("/var/lib/machines/", 0) == 0;
 }
 
 int RunPull(const std::string &name, const std::string &image) {
@@ -1239,12 +1304,9 @@ bool Controller(std::string &error) {
   }
 
   if (method == "create" || method == "update") {
-    MachineSpec spec = ParseMachineObject(request);
-    std::string spec_error;
-    if (!ValidSpec(spec, spec_error)) {
-      error = spec_error;
+    MachineSpec spec;
+    if (!ParseSpec(request, spec, error))
       return false;
-    }
     const std::vector<MachineSpec> existing = ListSavedSpecs();
     bool found = false;
     for (const MachineSpec &item : existing) {
@@ -1272,18 +1334,17 @@ bool Controller(std::string &error) {
     bool pull = method == "create";
     ObjectBool(request, "pull", pull);
     if (pull) {
-      PrintQueuePull(spec);
+      PrintQueuePull(spec, nspawn_path);
       return true;
     }
-    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(spec.name) +
-                "\",\"nspawn\":\"" + JSONEscape(nspawn_path) + "\"}");
+    PrintInvoke(MachineResponseJSON(spec.name, nspawn_path, false));
     return true;
   }
 
   std::string name;
   ObjectString(request, "name", name);
   if (!ValidMachineName(name)) {
-    error = "machine name must be 1-64 letters, digits, '-' or '_'";
+    error = "machine name must be 1-64 lowercase letters, digits, '-' or '_'";
     return false;
   }
 
@@ -1300,13 +1361,14 @@ bool Controller(std::string &error) {
     unlink(SpecPath(name).c_str());
     RemoveNspawnFiles(name);
     RemovePullState(name);
-    if (!remove_error.empty()) {
-      PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) +
-                  "\",\"purged\":false,\"error\":\"" +
-                  JSONEscape(remove_error) + "\"}");
-      return true;
-    }
-    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) + "\"}");
+    std::ostringstream body;
+    body << "{\"actions\":[{\"type\":\"remove\",\"name\":\""
+         << PullInstanceName(name) << "\"}],\"response\":{\"ok\":true,\"name\":\""
+         << JSONEscape(name) << '"';
+    if (!remove_error.empty())
+      body << ",\"purged\":false,\"error\":\"" << JSONEscape(remove_error) << '"';
+    body << "}}";
+    std::cout << body.str();
     return true;
   }
 
@@ -1348,8 +1410,8 @@ bool Controller(std::string &error) {
       return false;
     }
     WriteSpec(spec);
-    WriteNspawnFile(spec);
-    PrintQueuePull(spec);
+    const std::string nspawn_path = WriteNspawnFile(spec);
+    PrintQueuePull(spec, nspawn_path);
     return true;
   }
 
