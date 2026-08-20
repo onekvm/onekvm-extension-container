@@ -16,7 +16,9 @@ page for systemd-nspawn / `importctl` machines on the OneKVM host.
 - Checks that `systemd-nspawn` and `importctl` exist on the host.
 - Management page: create/list/start/stop/remove machines, with host or
   port-forward networking and bind mounts. Specs live under extension DATA,
-  not the 4 KiB settings blob.
+  not the 4 KiB settings blob. The sandbox cannot write
+  `/etc/systemd/nspawn`; the page reports `nspawn_applied` when systemd
+  will not load those drop-ins.
 - Lists, starts, and stops machines via `machinectl`.
 - Pulls OCI images with `importctl pull-oci` (needs host `systemd-container`
   and `libarchive`).

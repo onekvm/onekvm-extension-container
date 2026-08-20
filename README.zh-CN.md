@@ -14,7 +14,8 @@
   USB MSD 用。
 - 检查主机是否有 `systemd-nspawn` 和 `importctl`。
 - 管理页：创建/列表/启动/停止/删除容器，支持 host 或端口转发，以及绑定挂载。
-  规格写在扩展 DATA 目录，不占用 4 KiB 设置。
+  规格写在扩展 DATA 目录，不占用 4 KiB 设置。沙箱写不了 `/etc/systemd/nspawn`，
+  页面会返回 `nspawn_applied` 说明这些 drop-in 是否真正生效。
 - 用 `machinectl` 列出、启动、停止机器。
 - 用 `importctl pull-oci` 拉取 OCI 镜像（需要主机 `systemd-container` 和
   `libarchive`）。
