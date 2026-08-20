@@ -2,23 +2,23 @@
   const runtime = window.OneKVMPluginUI.v1
   const { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } = runtime.vue
   const {
-    NAlert, NButton, NCheckbox, NEmpty, NInput, NModal, NProgress, NSelect, NSpace, NTag,
-    useDialog, useMessage,
+    NAlert, NButton, NCheckbox, NEmpty, NInput, NModal, NProgress, NSelect, NSpace,
+    NTabPane, NTabs, NTag, useDialog, useMessage,
   } = runtime.naive
   const namePattern = /^[a-z0-9][a-z0-9_-]{0,63}$/
   const pathPattern = /^\/(?!.*\.\.)[^\s\\"]{1,255}$/
   const labels = runtime.i18n.createMessages({
     'zh-TW': {
       title: '容器管理',
-      description: '建立、拉取、啟動與連線 systemd-nspawn 容器。Cube 約 193 MB RAM，請只用 riscv64 小型映像。',
-      ready: '就緒',
-      missing: '缺少',
-      nspawn: 'nspawn',
+      description: '管理 systemd-nspawn 容器與本機映像。Cube 約 193 MB RAM，請只用 riscv64 小型映像。',
       listTitle: '容器',
+      imagesTitle: '映像',
       create: '建立容器',
+      pullImage: '拉取映像',
       edit: '編輯',
       name: '名稱',
       image: 'OCI 映像',
+      localImage: '本機映像',
       network: '網路',
       netHost: 'Host',
       netForward: '連接埠轉發',
@@ -34,8 +34,8 @@
       save: '儲存',
       cancel: '取消',
       remove: '刪除',
-      confirmRemove: '刪除容器及其本機映像？',
-      pull: '拉取',
+      confirmRemove: '刪除這個容器？',
+      confirmRemoveImage: '刪除這個本機映像？',
       start: '啟動',
       stop: '停止',
       connect: '終端',
@@ -45,6 +45,7 @@
       stopped: '已停止',
       notPulled: '未拉取',
       empty: '尚未建立容器。',
+      emptyImages: '尚未拉取映像。',
       invalid: '名稱須為小寫字母或數字開頭，最長 64 字元。',
       created: '容器已建立。',
       updated: '容器已更新。',
@@ -53,22 +54,25 @@
       pulling: '正在拉取',
       pullDone: '拉取完成',
       pullFailed: '拉取失敗',
+      imageRemoved: '映像已刪除。',
       needXterm: '宿主 UI 未提供 xterm.js，請更新 OneKVM UI。',
       needEnabled: '請先啟用擴充。',
       termTitle: '容器終端',
       imagePlaceholder: 'docker.io/riscv64/alpine:latest',
+      createFrom: '建立容器',
+      usedBy: '已被容器使用',
     },
     zh: {
       title: '容器管理',
-      description: '创建、拉取、启动并连接 systemd-nspawn 容器。Cube 大约 193 MB RAM，请只用 riscv64 小型镜像。',
-      ready: '就绪',
-      missing: '缺少',
-      nspawn: 'nspawn',
+      description: '管理 systemd-nspawn 容器和本地镜像。Cube 大约 193 MB RAM，请只用 riscv64 小型镜像。',
       listTitle: '容器',
+      imagesTitle: '镜像',
       create: '创建容器',
+      pullImage: '拉取镜像',
       edit: '编辑',
       name: '名称',
       image: 'OCI 镜像',
+      localImage: '本地镜像',
       network: '网络',
       netHost: 'Host',
       netForward: '端口转发',
@@ -84,8 +88,8 @@
       save: '保存',
       cancel: '取消',
       remove: '删除',
-      confirmRemove: '删除该容器及其本地镜像？',
-      pull: '拉取',
+      confirmRemove: '删除这个容器？',
+      confirmRemoveImage: '删除这个本地镜像？',
       start: '启动',
       stop: '停止',
       connect: '终端',
@@ -95,6 +99,7 @@
       stopped: '已停止',
       notPulled: '未拉取',
       empty: '还没有容器。',
+      emptyImages: '还没有本地镜像。',
       invalid: '名称须以小写字母或数字开头，最长 64 字符。',
       created: '容器已创建。',
       updated: '容器已更新。',
@@ -103,22 +108,25 @@
       pulling: '正在拉取',
       pullDone: '拉取完成',
       pullFailed: '拉取失败',
+      imageRemoved: '镜像已删除。',
       needXterm: '宿主 UI 未提供 xterm.js，请更新 OneKVM UI。',
       needEnabled: '请先启用扩展。',
       termTitle: '容器终端',
       imagePlaceholder: 'docker.io/riscv64/alpine:latest',
+      createFrom: '创建容器',
+      usedBy: '已被容器使用',
     },
     en: {
       title: 'Container manager',
-      description: 'Create, pull, start, and attach systemd-nspawn containers. The Cube has about 193 MB RAM — use small linux/riscv64 images.',
-      ready: 'ready',
-      missing: 'missing',
-      nspawn: 'nspawn',
+      description: 'Manage systemd-nspawn containers and local images. The Cube has about 193 MB RAM — use small linux/riscv64 images.',
       listTitle: 'Containers',
+      imagesTitle: 'Images',
       create: 'Create container',
+      pullImage: 'Pull image',
       edit: 'Edit',
       name: 'Name',
       image: 'OCI image',
+      localImage: 'Local image',
       network: 'Network',
       netHost: 'Host',
       netForward: 'Port forward',
@@ -134,8 +142,8 @@
       save: 'Save',
       cancel: 'Cancel',
       remove: 'Remove',
-      confirmRemove: 'Remove this container and its local image?',
-      pull: 'Pull',
+      confirmRemove: 'Remove this container?',
+      confirmRemoveImage: 'Remove this local image?',
       start: 'Start',
       stop: 'Stop',
       connect: 'Terminal',
@@ -145,6 +153,7 @@
       stopped: 'Stopped',
       notPulled: 'Not pulled',
       empty: 'No containers yet.',
+      emptyImages: 'No local images yet.',
       invalid: 'Name must start with a lowercase letter or digit and be at most 64 characters.',
       created: 'Container created.',
       updated: 'Container updated.',
@@ -153,10 +162,13 @@
       pulling: 'Pulling',
       pullDone: 'Pull finished',
       pullFailed: 'Pull failed',
+      imageRemoved: 'Image removed.',
       needXterm: 'The host UI does not expose xterm.js. Update OneKVM UI.',
       needEnabled: 'Enable the extension first.',
       termTitle: 'Container terminal',
       imagePlaceholder: 'docker.io/riscv64/alpine:latest',
+      createFrom: 'Create container',
+      usedBy: 'Used by a container',
     },
   })
 
@@ -183,6 +195,16 @@
     })).filter((item) => namePattern.test(item.name))
   }
 
+  function parseImages(value) {
+    if (!Array.isArray(value)) return []
+    return value.slice(0, 32).map((item) => ({
+      name: typeof item?.name === 'string' ? item.name.slice(0, 64) : '',
+      type: typeof item?.type === 'string' ? item.type.slice(0, 32) : '',
+      path: typeof item?.path === 'string' ? item.path.slice(0, 256) : '',
+      used_by: Number(item?.used_by) || 0,
+    })).filter((item) => namePattern.test(item.name))
+  }
+
   function specPayload(draft, pull) {
     const payload = {
       name: String(draft.name || '').trim(),
@@ -195,12 +217,18 @@
         read_only: item.read_only === true,
       })).filter((item) => item.source && item.target),
     }
+    const fromImage = String(draft.from_image || '').trim()
+    if (namePattern.test(fromImage)) payload.from_image = fromImage
     if (typeof pull === 'boolean') payload.pull = pull
     return payload
   }
 
   function emptyDraft() {
-    return { name: '', image: '', network: 'host', ports: '', mounts: [], pull: true }
+    return { name: '', image: '', from_image: '', network: 'host', ports: '', mounts: [], pull: false }
+  }
+
+  function emptyImageDraft() {
+    return { name: '', image: '' }
   }
 
   function termWebSocketURL(name, cols, rows) {
@@ -216,14 +244,18 @@
     name: 'ContainerManagerPage',
     props: { host: { type: Object, required: true } },
     setup(props) {
+      const tab = ref('containers')
       const machines = ref([])
+      const images = ref([])
       const busy = ref('')
       const error = ref('')
-      const hostStatus = ref(null)
       const pulls = ref([])
       const editorOpen = ref(false)
       const editorMode = ref('create')
       const editor = ref(emptyDraft())
+      const imageEditorOpen = ref(false)
+      const imageEditor = ref(emptyImageDraft())
+      const termOpen = ref(false)
       const termHost = ref(null)
       const termName = ref('')
       const connecting = ref(false)
@@ -238,6 +270,7 @@
         { label: labels.netHost, value: 'host' },
         { label: labels.netForward, value: 'port-forward' },
       ]
+      const imageOptions = computed(() => images.value.map((item) => ({ label: item.name, value: item.name })))
       const enabled = computed(() => props.host.extension.value.enabled === true)
       const editorValid = computed(() => {
         const draft = editor.value
@@ -251,6 +284,10 @@
           return pathPattern.test(source) && pathPattern.test(target)
         })
       })
+      const imageEditorValid = computed(() => {
+        const draft = imageEditor.value
+        return namePattern.test(draft.name.trim()) && draft.image.trim().length > 0
+      })
 
       let terminal = null
       let fitAddon = null
@@ -261,7 +298,7 @@
       let pullTimer = null
       let listTimer = null
 
-      function closeTerminal() {
+      function disposeTerminal() {
         dataDisposable?.dispose()
         resizeDisposable?.dispose()
         resizeObserver?.disconnect()
@@ -273,7 +310,11 @@
         socket = null
         terminal = null
         fitAddon = null
+      }
+      function closeTerminal() {
+        disposeTerminal()
         termName.value = ''
+        termOpen.value = false
       }
       function sendResize() {
         if (!socket || socket.readyState !== WebSocket.OPEN || !terminal) return
@@ -291,8 +332,8 @@
         if (pullTimer !== null) return
         pullTimer = window.setInterval(() => { void refreshPulls() }, 1000)
       }
-      function pullStatus(item) {
-        return pulls.value.find((entry) => entry.name === item.name) || null
+      function pullStatus(name) {
+        return pulls.value.find((entry) => entry.name === name) || null
       }
       function stateLabel(item) {
         if (item.state === 'running') return labels.running
@@ -317,17 +358,18 @@
         return 'default'
       }
 
-      async function refreshStatus() {
-        try {
-          hostStatus.value = await props.host.invoke('status', {})
-        } catch (reason) {
-          error.value = reason instanceof Error ? reason.message : String(reason)
-        }
-      }
       async function refreshMachines() {
         try {
           const result = await props.host.invoke('list', {})
           machines.value = parseListed(result?.machines)
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
+        }
+      }
+      async function refreshImages() {
+        try {
+          const result = await props.host.invoke('list_images', {})
+          images.value = parseImages(result?.images)
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         }
@@ -343,7 +385,7 @@
         }
       }
       async function refreshAll() {
-        await Promise.all([refreshStatus(), refreshMachines(), refreshPulls()])
+        await Promise.all([refreshMachines(), refreshImages(), refreshPulls()])
       }
 
       function openCreate() {
@@ -351,11 +393,24 @@
         editor.value = emptyDraft()
         editorOpen.value = true
       }
+      function openCreateFromImage(item) {
+        editorMode.value = 'create'
+        editor.value = {
+          ...emptyDraft(),
+          name: item.name,
+          image: item.name,
+          from_image: item.name,
+          pull: false,
+        }
+        tab.value = 'containers'
+        editorOpen.value = true
+      }
       function openEdit(item) {
         editorMode.value = 'edit'
         editor.value = {
           name: item.name,
           image: item.image,
+          from_image: '',
           network: item.network,
           ports: item.ports,
           mounts: item.mounts.map((mount) => ({ ...mount })),
@@ -363,9 +418,19 @@
         }
         editorOpen.value = true
       }
+      function openPullImage() {
+        imageEditor.value = emptyImageDraft()
+        imageEditorOpen.value = true
+      }
       function addMount() {
         if (editor.value.mounts.length >= 8) return
         editor.value.mounts.push({ id: `${Date.now()}-${Math.random()}`, source: '', target: '', read_only: false })
+      }
+      function selectLocalImage(name) {
+        editor.value.image = name
+        editor.value.from_image = name
+        editor.value.pull = false
+        if (!editor.value.name) editor.value.name = name
       }
       async function commitEditor() {
         if (!editorValid.value || busy.value) return
@@ -374,7 +439,12 @@
           return
         }
         const creating = editorMode.value === 'create'
-        const payload = specPayload(editor.value, creating ? editor.value.pull !== false : undefined)
+        const local = images.value.some((item) => item.name === editor.value.image.trim())
+        if (local) {
+          editor.value.from_image = editor.value.image.trim()
+          editor.value.pull = false
+        }
+        const payload = specPayload(editor.value, creating && !local ? editor.value.pull === true : false)
         busy.value = creating ? `create-${payload.name}` : `update-${payload.name}`
         error.value = ''
         try {
@@ -392,28 +462,62 @@
             startPullPoll()
           }
           message.success(creating ? labels.created : labels.updated)
-          await refreshMachines()
+          await refreshAll()
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
           busy.value = ''
         }
       }
-      function confirmRemove(item) {
-        const prompt = `${labels.confirmRemove} ${item.name}`
+      async function commitImagePull() {
+        if (!imageEditorValid.value || busy.value) return
+        if (!enabled.value) {
+          error.value = labels.needEnabled
+          return
+        }
+        const name = imageEditor.value.name.trim()
+        const image = imageEditor.value.image.trim()
+        busy.value = `pull_image-${name}`
+        error.value = ''
+        try {
+          const result = await props.host.invoke('pull_image', { name, image })
+          if (result && result.ok === false && result.error) {
+            error.value = result.error
+            return
+          }
+          imageEditorOpen.value = false
+          pulls.value = [...pulls.value.filter((entry) => entry.name !== name), {
+            name, image, state: 'queued', percent: 0, detail: labels.pulled,
+          }]
+          startPullPoll()
+          message.success(labels.pulled)
+          await refreshPulls()
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
+        } finally {
+          busy.value = ''
+        }
+      }
+      function ask(title, content, action) {
         if (dialog && typeof dialog.warning === 'function') {
           dialog.warning({
-            title: labels.remove,
-            content: prompt,
+            title,
+            content,
             positiveText: labels.remove,
             negativeText: labels.cancel,
-            onPositiveClick: () => remove(item),
+            onPositiveClick: action,
           })
           return
         }
-        if (window.confirm(prompt)) void remove(item)
+        if (window.confirm(content)) void action()
       }
-      async function remove(item) {
+      function confirmRemove(item) {
+        ask(labels.remove, `${labels.confirmRemove} ${item.name}`, () => removeMachine(item))
+      }
+      function confirmRemoveImage(item) {
+        ask(labels.remove, `${labels.confirmRemoveImage} ${item.name}`, () => removeImage(item))
+      }
+      async function removeMachine(item) {
         if (!enabled.value) {
           error.value = labels.needEnabled
           return
@@ -422,10 +526,28 @@
         error.value = ''
         try {
           if (termName.value === item.name) closeTerminal()
-          const result = await props.host.invoke('remove', { name: item.name, purge: true })
+          const result = await props.host.invoke('remove', { name: item.name, purge: false })
           if (result && result.error) error.value = result.error
           else message.success(labels.removed)
-          await refreshMachines()
+          await refreshAll()
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
+        } finally {
+          busy.value = ''
+        }
+      }
+      async function removeImage(item) {
+        if (!enabled.value) {
+          error.value = labels.needEnabled
+          return
+        }
+        busy.value = `remove_image-${item.name}`
+        error.value = ''
+        try {
+          const result = await props.host.invoke('remove_image', { name: item.name })
+          if (result && result.ok === false && result.error) error.value = result.error
+          else message.success(labels.imageRemoved)
+          await refreshAll()
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
@@ -442,27 +564,17 @@
         busy.value = `${method}-${name}`
         error.value = ''
         try {
-          const payload = method === 'pull' ? { name, image: item.image.trim() } : { name }
-          const result = await props.host.invoke(method, payload)
+          const result = await props.host.invoke(method, { name })
           if (result && result.ok === false && result.error) error.value = result.error
-          else {
-            if (result && result.warning) error.value = result.warning
-            if (method === 'pull') {
-              pulls.value = [...pulls.value.filter((entry) => entry.name !== name), {
-                name, image: item.image, state: 'queued', percent: 0, detail: labels.pulled,
-              }]
-              startPullPoll()
-              message.success(labels.pulled)
-            }
-          }
-          await refreshMachines()
+          else if (result && result.warning) error.value = result.warning
+          await refreshAll()
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
           busy.value = ''
         }
       }
-      async function connectTerminal(item) {
+      function openTerminal(item) {
         const name = item.name.trim()
         if (!namePattern.test(name) || connecting.value) return
         if (!enabled.value) {
@@ -473,9 +585,15 @@
           error.value = labels.needXterm
           return
         }
+        disposeTerminal()
+        termName.value = name
+        termOpen.value = true
+      }
+      async function mountTerminal() {
+        const name = termName.value
+        if (!name || !termOpen.value) return
         connecting.value = true
         error.value = ''
-        closeTerminal()
         try {
           const { Terminal, FitAddon } = await runtime.xterm.load()
           await nextTick()
@@ -494,14 +612,14 @@
           fitAddon.fit()
           socket = new WebSocket(termWebSocketURL(name, terminal.cols || 80, terminal.rows || 24))
           socket.binaryType = 'arraybuffer'
-          socket.addEventListener('open', () => { sendResize(); termName.value = name })
+          socket.addEventListener('open', () => sendResize())
           socket.addEventListener('message', (event) => {
             if (!terminal) return
             if (typeof event.data === 'string') terminal.write(event.data)
             else terminal.write(new Uint8Array(event.data))
           })
           socket.addEventListener('error', () => { error.value = 'terminal websocket failed' })
-          socket.addEventListener('close', () => { if (termName.value === name) termName.value = '' })
+          socket.addEventListener('close', () => { if (termName.value === name && termOpen.value) termName.value = name })
           dataDisposable = terminal.onData((data) => {
             if (socket?.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data))
           })
@@ -509,7 +627,7 @@
           resizeObserver = new ResizeObserver(() => { fitAddon?.fit(); sendResize() })
           resizeObserver.observe(termHost.value)
         } catch (reason) {
-          closeTerminal()
+          disposeTerminal()
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
           connecting.value = false
@@ -518,7 +636,10 @@
 
       onMounted(() => {
         void refreshAll()
-        listTimer = window.setInterval(() => { void refreshMachines() }, 3000)
+        listTimer = window.setInterval(() => {
+          void refreshMachines()
+          void refreshImages()
+        }, 3000)
       })
       watch(enabled, (value) => {
         if (!value) closeTerminal()
@@ -530,11 +651,16 @@
         if (listTimer !== null) window.clearInterval(listTimer)
       })
 
-      function capability(ok, label) {
-        return h(NTag, { size: 'small', type: ok ? 'success' : 'warning' }, { default: () => `${label}: ${ok ? labels.ready : labels.missing}` })
-      }
       function field(label, control) {
         return h('label', { class: 'cm-field' }, [h('span', label), control])
+      }
+      function pullBlock(name) {
+        const pull = pullStatus(name)
+        if (!pull || pull.state === 'idle') return null
+        return h('div', { class: 'cm-pull' }, [
+          h(NProgress, { percentage: Math.max(0, Math.min(100, Number(pull.percent) || 0)), processing: pullActive(pull), status: pullBarStatus(pull), showIndicator: true }),
+          h('small', pullLabel(pull)),
+        ])
       }
 
       return () => h('section', { class: 'cm-page' }, [
@@ -546,69 +672,101 @@
           h(NSpace, { size: 'small' }, {
             default: () => [
               h(NButton, { size: 'small', onClick: refreshAll }, { default: () => labels.refresh }),
-              h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || !enabled.value }, { default: () => labels.create }),
+              tab.value === 'images'
+                ? h(NButton, { type: 'primary', onClick: openPullImage, disabled: !enabled.value }, { default: () => labels.pullImage })
+                : h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || !enabled.value }, { default: () => labels.create }),
             ],
           }),
         ]),
         error.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => error.value }) : null,
-        hostStatus.value ? h(NSpace, { size: 'small', class: 'cm-caps' }, {
+        h(NTabs, { value: tab.value, type: 'line', 'onUpdate:value': (value) => { tab.value = value } }, {
           default: () => [
-            capability(hostStatus.value.nspawn, labels.nspawn),
-            capability(hostStatus.value.importctl, 'importctl'),
-            capability(hostStatus.value.machinectl, 'machinectl'),
-            capability(hostStatus.value.pid_ns, 'PID ns'),
-          ],
-        }) : null,
-        h('article', { class: 'cm-list' }, [
-          h('strong', labels.listTitle),
-          machines.value.length === 0
-            ? h(NEmpty, { description: labels.empty }, {
-              extra: () => h(NButton, { size: 'small', type: 'primary', disabled: !enabled.value, onClick: openCreate }, { default: () => labels.create }),
-            })
-            : machines.value.map((item) => {
-              const pull = pullStatus(item)
-              return h('div', { key: item.name, class: 'cm-card' }, [
-                h('div', { class: 'cm-card-head' }, [
-                  h('div', [
-                    h('div', { class: 'cm-name' }, item.name),
-                    h('code', item.image || labels.imagePlaceholder),
-                    h('div', { class: 'cm-meta' }, [
-                      item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
-                      item.mounts.length ? ` · ${item.mounts.length} ${labels.mounts}` : '',
-                    ].join('')),
-                  ]),
-                  h(NTag, { size: 'small', type: stateType(item) }, { default: () => stateLabel(item) }),
-                ]),
-                h(NSpace, { size: 'small', wrap: true }, {
-                  default: () => [
-                    h(NButton, { size: 'small', onClick: () => invoke('pull', item), loading: busy.value === `pull-${item.name}` || pullActive(pull) }, { default: () => labels.pull }),
-                    h(NButton, { size: 'small', disabled: item.state === 'missing' && !item.image_present, onClick: () => invoke('start', item), loading: busy.value === `start-${item.name}` }, { default: () => labels.start }),
-                    h(NButton, { size: 'small', disabled: item.state !== 'running', onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.name}` }, { default: () => labels.stop }),
-                    h(NButton, {
-                      size: 'small',
-                      type: termName.value === item.name ? 'primary' : 'default',
-                      disabled: item.state !== 'running',
-                      loading: connecting.value && termName.value === item.name,
-                      onClick: () => connectTerminal(item),
-                    }, { default: () => labels.connect }),
-                    h(NButton, { size: 'small', onClick: () => openEdit(item) }, { default: () => labels.edit }),
-                    h(NButton, { size: 'small', type: 'error', ghost: true, loading: busy.value === `remove-${item.name}`, onClick: () => confirmRemove(item) }, { default: () => labels.remove }),
-                  ],
-                }),
-                pull && pull.state !== 'idle' ? h('div', { class: 'cm-pull' }, [
-                  h(NProgress, { percentage: Math.max(0, Math.min(100, Number(pull.percent) || 0)), processing: pullActive(pull), status: pullBarStatus(pull), showIndicator: true }),
-                  h('small', pullLabel(pull)),
-                ]) : null,
-              ])
+            h(NTabPane, { name: 'containers', tab: labels.listTitle }, {
+              default: () => h('article', { class: 'cm-list' }, [
+                machines.value.length === 0
+                  ? h(NEmpty, { description: labels.empty }, {
+                    extra: () => h(NButton, { size: 'small', type: 'primary', disabled: !enabled.value, onClick: openCreate }, { default: () => labels.create }),
+                  })
+                  : machines.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
+                    h('div', { class: 'cm-card-head' }, [
+                      h('div', [
+                        h('div', { class: 'cm-name' }, item.name),
+                        h('code', item.image || labels.imagePlaceholder),
+                        h('div', { class: 'cm-meta' }, [
+                          item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
+                          item.mounts.length ? ` · ${item.mounts.length} ${labels.mounts}` : '',
+                        ].join('')),
+                      ]),
+                      h(NTag, { size: 'small', type: stateType(item) }, { default: () => stateLabel(item) }),
+                    ]),
+                    h(NSpace, { size: 'small', wrap: true }, {
+                      default: () => [
+                        h(NButton, { size: 'small', disabled: item.state === 'missing' && !item.image_present, onClick: () => invoke('start', item), loading: busy.value === `start-${item.name}` }, { default: () => labels.start }),
+                        h(NButton, { size: 'small', disabled: item.state !== 'running', onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.name}` }, { default: () => labels.stop }),
+                        h(NButton, {
+                          size: 'small',
+                          type: termOpen.value && termName.value === item.name ? 'primary' : 'default',
+                          disabled: item.state !== 'running',
+                          loading: connecting.value && termName.value === item.name,
+                          onClick: () => openTerminal(item),
+                        }, { default: () => labels.connect }),
+                        h(NButton, { size: 'small', onClick: () => openEdit(item) }, { default: () => labels.edit }),
+                        h(NButton, { size: 'small', type: 'error', ghost: true, loading: busy.value === `remove-${item.name}`, onClick: () => confirmRemove(item) }, { default: () => labels.remove }),
+                      ],
+                    }),
+                    pullBlock(item.name),
+                  ])),
+              ]),
             }),
-        ]),
-        h('article', { class: 'cm-term' }, [
-          h('header', [
-            h('strong', labels.termTitle),
-            termName.value ? h(NButton, { size: 'small', onClick: closeTerminal }, { default: () => `${labels.disconnect} ${termName.value}` }) : null,
-          ]),
-          h('div', { class: 'cm-term-host', ref: termHost }),
-        ]),
+            h(NTabPane, { name: 'images', tab: labels.imagesTitle }, {
+              default: () => h('article', { class: 'cm-list' }, [
+                images.value.length === 0 && !pulls.value.some(pullActive)
+                  ? h(NEmpty, { description: labels.emptyImages }, {
+                    extra: () => h(NButton, { size: 'small', type: 'primary', disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
+                  })
+                  : null,
+                images.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
+                  h('div', { class: 'cm-card-head' }, [
+                    h('div', [
+                      h('div', { class: 'cm-name' }, item.name),
+                      h('code', item.path || item.type || labels.localImage),
+                      h('div', { class: 'cm-meta' }, [
+                        item.type,
+                        item.used_by ? ` · ${labels.usedBy}` : '',
+                      ].filter(Boolean).join('')),
+                    ]),
+                    h(NTag, { size: 'small', type: item.used_by ? 'success' : 'default' }, { default: () => item.type || labels.localImage }),
+                  ]),
+                  h(NSpace, { size: 'small', wrap: true }, {
+                    default: () => [
+                      h(NButton, { size: 'small', onClick: () => openCreateFromImage(item), disabled: machines.value.length >= 16 }, { default: () => labels.createFrom }),
+                      h(NButton, { size: 'small', type: 'error', ghost: true, loading: busy.value === `remove_image-${item.name}`, onClick: () => confirmRemoveImage(item) }, { default: () => labels.remove }),
+                    ],
+                  }),
+                  pullBlock(item.name),
+                ])),
+                pulls.value.filter((entry) => pullActive(entry) && !images.value.some((item) => item.name === entry.name)).map((entry) => h('div', { key: `pull-${entry.name}`, class: 'cm-card' }, [
+                  h('div', { class: 'cm-name' }, entry.name),
+                  h('code', entry.image || ''),
+                  pullBlock(entry.name),
+                ])),
+              ]),
+            }),
+          ],
+        }),
+        h(NModal, {
+          show: termOpen.value,
+          'onUpdate:show': (value) => { if (!value) closeTerminal() },
+          preset: 'card',
+          title: `${labels.termTitle}${termName.value ? ` · ${termName.value}` : ''}`,
+          style: { width: 'min(920px, 94vw)' },
+          bordered: false,
+          maskClosable: true,
+          onAfterEnter: () => { void mountTerminal() },
+        }, {
+          default: () => h('div', { class: 'cm-term-host', ref: termHost }),
+          footer: () => h(NButton, { onClick: closeTerminal }, { default: () => labels.disconnect }),
+        }),
         h(NModal, {
           show: editorOpen.value,
           'onUpdate:show': (value) => { editorOpen.value = value },
@@ -628,8 +786,27 @@
               value: editor.value.image,
               maxlength: 256,
               placeholder: labels.imagePlaceholder,
-              'onUpdate:value': (value) => { editor.value.image = value },
+              'onUpdate:value': (value) => {
+                editor.value.image = value
+                const local = images.value.some((item) => item.name === String(value || '').trim())
+                editor.value.from_image = local ? String(value).trim() : ''
+                if (local) editor.value.pull = false
+              },
             })),
+            imageOptions.value.length && editorMode.value === 'create'
+              ? h('div', { class: 'cm-field' }, [
+                h('span', labels.localImage),
+                h(NSpace, { size: 'small', wrap: true }, {
+                  default: () => imageOptions.value.map((option) => h(NTag, {
+                    key: option.value,
+                    size: 'small',
+                    checkable: true,
+                    checked: editor.value.from_image === option.value,
+                    onClick: () => selectLocalImage(option.value),
+                  }, { default: () => option.label })),
+                }),
+              ])
+              : null,
             field(labels.network, h(NSelect, {
               value: editor.value.network,
               options: networkOptions,
@@ -653,8 +830,8 @@
               ])),
               h(NButton, { size: 'small', dashed: true, disabled: editor.value.mounts.length >= 8, onClick: addMount }, { default: () => labels.addMount }),
             ]),
-            editorMode.value === 'create'
-              ? h(NCheckbox, { checked: editor.value.pull !== false, 'onUpdate:checked': (value) => { editor.value.pull = value } }, { default: () => labels.pullNow })
+            editorMode.value === 'create' && !editor.value.from_image
+              ? h(NCheckbox, { checked: editor.value.pull === true, 'onUpdate:checked': (value) => { editor.value.pull = value } }, { default: () => labels.pullNow })
               : null,
           ]),
           footer: () => h(NSpace, { justify: 'end' }, {
@@ -666,6 +843,39 @@
                 loading: busy.value.startsWith('create-') || busy.value.startsWith('update-'),
                 onClick: commitEditor,
               }, { default: () => editorMode.value === 'create' ? labels.confirm : labels.save }),
+            ],
+          }),
+        }),
+        h(NModal, {
+          show: imageEditorOpen.value,
+          'onUpdate:show': (value) => { imageEditorOpen.value = value },
+          preset: 'card',
+          title: labels.pullImage,
+          style: { width: 'min(520px, 92vw)' },
+        }, {
+          default: () => h('div', { class: 'cm-editor' }, [
+            field(labels.name, h(NInput, {
+              value: imageEditor.value.name,
+              maxlength: 64,
+              placeholder: 'alpine',
+              'onUpdate:value': (value) => { imageEditor.value.name = value },
+            })),
+            field(labels.image, h(NInput, {
+              value: imageEditor.value.image,
+              maxlength: 256,
+              placeholder: labels.imagePlaceholder,
+              'onUpdate:value': (value) => { imageEditor.value.image = value },
+            })),
+          ]),
+          footer: () => h(NSpace, { justify: 'end' }, {
+            default: () => [
+              h(NButton, { onClick: () => { imageEditorOpen.value = false } }, { default: () => labels.cancel }),
+              h(NButton, {
+                type: 'primary',
+                disabled: !imageEditorValid.value,
+                loading: busy.value.startsWith('pull_image-'),
+                onClick: commitImagePull,
+              }, { default: () => labels.pullImage }),
             ],
           }),
         }),
@@ -681,7 +891,7 @@
       .cm-header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
       .cm-header h2 { margin: 0; font-size: 20px; }
       .cm-copy { margin: 6px 0 0; color: var(--n-text-color-3, #888); }
-      .cm-list { display: grid; gap: 10px; }
+      .cm-list { display: grid; gap: 10px; padding-top: 8px; }
       .cm-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--n-border-color, #444); border-radius: 8px; }
       .cm-card-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
       .cm-name { font-weight: 650; }
@@ -689,8 +899,7 @@
       .cm-meta { margin-top: 4px; font-size: 12px; color: var(--n-text-color-3, #888); }
       .cm-pull { display: grid; gap: 4px; }
       .cm-pull small { color: var(--n-text-color-3, #888); overflow-wrap: anywhere; }
-      .cm-term header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
-      .cm-term-host { height: 280px; padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
+      .cm-term-host { height: min(60vh, 420px); padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
       .cm-term-host .xterm { height: 100%; }
       .cm-editor { display: grid; gap: 12px; }
       .cm-field { display: grid; gap: 6px; }

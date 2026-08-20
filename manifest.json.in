@@ -61,13 +61,16 @@
   "methods": {
     "status": {"available_when_disabled": true},
     "list": {},
+    "list_images": {},
     "progress": {},
     "create": {},
     "update": {},
     "remove": {},
+    "remove_image": {},
     "start": {},
     "stop": {},
-    "pull": {}
+    "pull": {},
+    "pull_image": {}
   },
   "settings_schema": {
     "type": "object",

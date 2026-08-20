@@ -903,12 +903,21 @@ void MigrateSettings(std::string_view input) {
     unlink(tmp.c_str());
 }
 
-std::set<std::string> MachineNamesFromCommand(
-    const std::vector<std::string> &command) {
+void RunMachineCtl(const std::vector<std::string> &arguments, std::string &output,
+                   std::string &error) {
+  std::vector<std::string> json_command = {"/usr/bin/machinectl", "--output=json",
+                                           "--no-pager"};
+  json_command.insert(json_command.end(), arguments.begin(), arguments.end());
+  if (RunCommand(json_command, output, error, 3) && !output.empty() &&
+      output.front() == '[')
+    return;
+  std::vector<std::string> text_command = {"/usr/bin/machinectl", "--no-pager"};
+  text_command.insert(text_command.end(), arguments.begin(), arguments.end());
+  RunCommand(text_command, output, error, 3);
+}
+
+std::set<std::string> ParseMachineNames(const std::string &output) {
   std::set<std::string> names;
-  std::string output;
-  std::string command_error;
-  RunCommand(command, output, command_error, 3);
   for (const std::string_view object : JsonArrayObjects(output)) {
     std::string name;
     ObjectString(object, "machine", name);
@@ -925,7 +934,8 @@ std::set<std::string> MachineNamesFromCommand(
   std::string line;
   while (std::getline(lines, line)) {
     if (line.empty() || line.compare(0, 7, "MACHINE") == 0 ||
-        line.compare(0, 5, "IMAGE") == 0 || line.compare(0, 2, "No") == 0)
+        line.compare(0, 5, "IMAGE") == 0 || line.compare(0, 4, "NAME") == 0 ||
+        line.compare(0, 2, "No") == 0)
       continue;
     std::string name;
     for (const unsigned char character : line) {
@@ -978,6 +988,17 @@ void PrintQueuePull(const MachineSpec &spec, const std::string &nspawn_path) {
             << JSONEscape(spec.name) << "\",\"" << JSONEscape(spec.image)
             << "\"],\"restart\":\"no\"}],\"response\":"
             << MachineResponseJSON(spec.name, nspawn_path, true) << '}';
+}
+
+void PrintQueueImagePull(const std::string &name, const std::string &image) {
+  WritePullState(name, image, "queued", 0, "queued");
+  std::cout << "{\"actions\":[{\"type\":\"ensure\",\"name\":\""
+            << PullInstanceName(name)
+            << "\",\"command\":[\"bin/onekvm-container\",\"--pull\",\""
+            << JSONEscape(name) << "\",\"" << JSONEscape(image)
+            << "\"],\"restart\":\"no\"}],\"response\":{\"ok\":true,"
+               "\"queued\":true,\"name\":\""
+            << JSONEscape(name) << "\"}}";
 }
 
 std::string WriteNspawnFile(const MachineSpec &spec) {
@@ -1168,40 +1189,101 @@ std::string ProgressBody() {
   return body.str();
 }
 
+struct ImageInfo {
+  std::string name;
+  std::string type;
+  std::string path;
+};
+
+std::vector<ImageInfo> ParseImageList(const std::string &output) {
+  std::vector<ImageInfo> images;
+  for (const std::string_view object : JsonArrayObjects(output)) {
+    ImageInfo info;
+    ObjectString(object, "name", info.name);
+    if (info.name.empty())
+      ObjectString(object, "image", info.name);
+    ObjectString(object, "type", info.type);
+    ObjectString(object, "path", info.path);
+    if (!ValidMachineName(info.name))
+      continue;
+    images.push_back(info);
+    if (images.size() >= 32)
+      return images;
+  }
+  if (!images.empty())
+    return images;
+  std::istringstream lines(output);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (line.empty() || line.compare(0, 7, "MACHINE") == 0 ||
+        line.compare(0, 5, "IMAGE") == 0 || line.compare(0, 4, "NAME") == 0 ||
+        line.compare(0, 2, "No") == 0)
+      continue;
+    ImageInfo info;
+    std::istringstream fields(line);
+    if (!(fields >> info.name >> info.type))
+      continue;
+    std::string token;
+    if (fields >> token && token.front() == '/')
+      info.path = token;
+    if (!ValidMachineName(info.name))
+      continue;
+    images.push_back(info);
+    if (images.size() >= 32)
+      break;
+  }
+  std::sort(images.begin(), images.end(),
+            [](const ImageInfo &left, const ImageInfo &right) {
+              return left.name < right.name;
+            });
+  return images;
+}
+
+std::string ImagesBody() {
+  std::string output;
+  std::string command_error;
+  RunMachineCtl({"list-images"}, output, command_error);
+  const std::vector<ImageInfo> images = ParseImageList(output);
+  const std::vector<MachineSpec> specs = ListSavedSpecs();
+  std::ostringstream body;
+  body << "{\"ok\":true,\"images\":[";
+  bool first = true;
+  for (const ImageInfo &info : images) {
+    int used = 0;
+    for (const MachineSpec &spec : specs) {
+      if (spec.name == info.name)
+        ++used;
+    }
+    if (!first)
+      body << ',';
+    first = false;
+    body << "{\"name\":\"" << JSONEscape(info.name) << "\",\"type\":\""
+         << JSONEscape(info.type) << "\",\"path\":\"" << JSONEscape(info.path)
+         << "\",\"used_by\":" << used << '}';
+  }
+  body << "]}";
+  return body.str();
+}
+
 std::string ListBody() {
   const std::vector<MachineSpec> specs = ListSavedSpecs();
-  const std::set<std::string> running = MachineNamesFromCommand(
-      {"/usr/bin/machinectl", "list", "--no-pager", "--json=short"});
-  const std::set<std::string> images = MachineNamesFromCommand(
-      {"/usr/bin/machinectl", "list-images", "--no-pager", "--json=short"});
-  std::map<std::string, MachineSpec> by_name;
-  std::set<std::string> names;
-  for (const MachineSpec &spec : specs) {
-    by_name[spec.name] = spec;
-    names.insert(spec.name);
-  }
-  for (const std::string &name : running)
-    names.insert(name);
-  for (const std::string &name : images)
-    names.insert(name);
+  std::string running_output;
+  std::string running_error;
+  RunMachineCtl({"list"}, running_output, running_error);
+  const std::set<std::string> running = ParseMachineNames(running_output);
+  std::string image_output;
+  std::string image_error;
+  RunMachineCtl({"list-images"}, image_output, image_error);
+  std::set<std::string> images;
+  for (const ImageInfo &info : ParseImageList(image_output))
+    images.insert(info.name);
   std::ostringstream body;
   body << "{\"ok\":true,\"machines\":[";
   bool first = true;
-  std::size_t count = 0;
-  for (const std::string &name : names) {
-    if (count >= 32)
-      break;
-    MachineSpec spec;
-    spec.name = name;
-    spec.network = "host";
-    const auto found = by_name.find(name);
-    if (found != by_name.end())
-      spec = found->second;
-    if (spec.image.empty())
-      spec.image = name;
-    const bool image_present = ImagePresent(name, images);
+  for (const MachineSpec &spec : specs) {
+    const bool image_present = ImagePresent(spec.name, images);
     const char *state = "missing";
-    if (running.count(name) != 0)
+    if (running.count(spec.name) != 0)
       state = "running";
     else if (image_present)
       state = "stopped";
@@ -1212,7 +1294,6 @@ std::string ListBody() {
     if (!first)
       body << ',';
     first = false;
-    ++count;
     body << json << ",\"state\":\"" << state
          << "\",\"image_present\":" << (image_present ? "true" : "false")
          << '}';
@@ -1298,6 +1379,11 @@ bool Controller(std::string &error) {
     return true;
   }
 
+  if (method == "list_images") {
+    PrintInvoke(ImagesBody());
+    return true;
+  }
+
   if (method == "progress") {
     PrintInvoke(ProgressBody());
     return true;
@@ -1330,8 +1416,26 @@ bool Controller(std::string &error) {
       error = "cannot write machine spec";
       return false;
     }
+    std::string from_image;
+    ObjectString(request, "from_image", from_image);
+    if (!from_image.empty()) {
+      if (!ValidMachineName(from_image)) {
+        error = "source image name is invalid";
+        return false;
+      }
+      if (from_image != spec.name) {
+        std::string output;
+        std::string command_error;
+        if (!RunCommand({"/usr/bin/machinectl", "clone", from_image, spec.name},
+                        output, command_error)) {
+          PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
+                      "\"}");
+          return true;
+        }
+      }
+    }
     const std::string nspawn_path = WriteNspawnFile(spec);
-    bool pull = method == "create";
+    bool pull = method == "create" && from_image.empty();
     ObjectBool(request, "pull", pull);
     if (pull) {
       PrintQueuePull(spec, nspawn_path);
@@ -1369,6 +1473,38 @@ bool Controller(std::string &error) {
       body << ",\"purged\":false,\"error\":\"" << JSONEscape(remove_error) << '"';
     body << "}}";
     std::cout << body.str();
+    return true;
+  }
+
+  if (method == "remove_image") {
+    std::string output;
+    std::string command_error;
+    RunCommand({"/usr/bin/machinectl", "stop", name}, output, command_error, 4);
+    if (!RunCommand({"/usr/bin/machinectl", "remove", name}, output,
+                    command_error, 4)) {
+      std::cout << "{\"actions\":[{\"type\":\"remove\",\"name\":\""
+                << PullInstanceName(name)
+                << "\"}],\"response\":{\"ok\":false,\"name\":\""
+                << JSONEscape(name) << "\",\"error\":\""
+                << JSONEscape(command_error) << "\"}}";
+      return true;
+    }
+    RemovePullState(name);
+    std::cout << "{\"actions\":[{\"type\":\"remove\",\"name\":\""
+              << PullInstanceName(name)
+              << "\"}],\"response\":{\"ok\":true,\"name\":\""
+              << JSONEscape(name) << "\"}}";
+    return true;
+  }
+
+  if (method == "pull_image") {
+    std::string image;
+    ObjectString(request, "image", image);
+    if (!ValidImageRef(image)) {
+      error = "OCI image reference is empty or contains control characters";
+      return false;
+    }
+    PrintQueueImagePull(name, image);
     return true;
   }
 

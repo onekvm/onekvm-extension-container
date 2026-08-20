@@ -14,11 +14,11 @@ page for systemd-nspawn / `importctl` machines on the OneKVM host.
   `modprobe` them before the extension starts (built-in kernels still
   succeed). `loop` and `dm-mod` stay in the base kernel for RAUC and USB MSD.
 - Checks that `systemd-nspawn` and `importctl` exist on the host.
-- Management page: create/list/start/stop/remove machines, with host or
-  port-forward networking and bind mounts. Specs live under extension DATA,
-  not the 4 KiB settings blob. The sandbox cannot write
-  `/etc/systemd/nspawn`; the page reports `nspawn_applied` when systemd
-  will not load those drop-ins.
+- Management page with separate container and image lists. Create, start,
+  stop, and attach machines; pull and delete local nspawn images.
+  Specs live under extension DATA, not the 4 KiB settings blob. The sandbox
+  cannot write `/etc/systemd/nspawn`; the page reports `nspawn_applied` when
+  systemd will not load those drop-ins. Terminals open in a dedicated modal.
 - Lists, starts, and stops machines via `machinectl`.
 - Pulls OCI images with `importctl pull-oci` (needs host `systemd-container`
   and `libarchive`).
