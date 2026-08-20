@@ -499,15 +499,12 @@ bool Controller(std::string &error) {
       error = "OCI image reference is empty or contains control characters";
       return false;
     }
-    std::string output;
-    std::string command_error;
-    if (!RunCommand({"/usr/bin/importctl", "pull-oci", image, name}, output,
-                    command_error)) {
-      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
-                  "\"}");
-      return true;
-    }
-    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) + "\"}");
+    std::cout << "{\"actions\":[{\"type\":\"ensure\",\"name\":\"pull\","
+                 "\"command\":[\"bin/onekvm-container\",\"--pull\",\""
+              << JSONEscape(name) << "\",\"" << JSONEscape(image)
+              << "\"],\"restart\":\"no\"}],\"response\":{\"ok\":true,"
+                 "\"queued\":true,\"name\":\""
+              << JSONEscape(name) << "\"}}";
     return true;
   }
 
@@ -526,8 +523,16 @@ int main(int argc, char **argv) {
     return Health();
   } else if (argc == 2 && std::string_view(argv[1]) == "--term") {
     return RunTerm();
+  } else if (argc == 4 && std::string_view(argv[1]) == "--pull") {
+    if (!ValidMachineName(argv[2]) || !ValidImageRef(argv[3])) {
+      error = "invalid pull name or image reference";
+    } else {
+      execl("/usr/bin/importctl", "importctl", "pull-oci", "--", argv[3],
+            argv[2], static_cast<char *>(nullptr));
+      error = std::strerror(errno);
+    }
   } else {
-    error = "usage: onekvm-container --controller|--health|--term";
+    error = "usage: onekvm-container --controller|--health|--term|--pull NAME IMAGE";
   }
   std::cerr << "onekvm-container: " << error << '\n';
   return 1;
