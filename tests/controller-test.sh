@@ -20,6 +20,9 @@ printf '%s' '{"event":"invoke","extension_id":"container","method":"status"}' |
 printf '%s' '{"event":"invoke","extension_id":"container","method":"pull","request":{"name":"web","image":"docker.io/library/alpine:latest"}}' |
   "$build/onekvm-container" --controller | grep -q '"queued":true'
 
+ONEKVM_EXTENSION_DATA="$build" printf '%s' '{"event":"invoke","extension_id":"container","method":"progress"}' |
+  "$build/onekvm-container" --controller | grep -q '"state":"idle"'
+
 if printf '%s' '{"event":"invoke","extension_id":"container","method":"start","request":{"name":"bad name"}}' |
     "$build/onekvm-container" --controller; then
   echo "invalid machine name was accepted" >&2

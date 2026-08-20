@@ -11,6 +11,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -387,6 +388,259 @@ bool ValidImageRef(std::string_view ref) {
   return true;
 }
 
+std::string DataDir() {
+  const char *directory = std::getenv("ONEKVM_EXTENSION_DATA");
+  if (directory == nullptr || *directory == '\0')
+    return {};
+  return directory;
+}
+
+std::string PullStatePath() {
+  const std::string directory = DataDir();
+  if (directory.empty())
+    return {};
+  return directory + "/pull.json";
+}
+
+std::string LastDetailLine(std::string_view text) {
+  std::string line;
+  std::size_t end = text.size();
+  while (end > 0) {
+    const std::size_t start = text.rfind('\n', end - 1);
+    const std::size_t begin = start == std::string_view::npos ? 0 : start + 1;
+    std::string candidate(text.substr(begin, end - begin));
+    while (!candidate.empty() &&
+           (candidate.back() == '\r' || candidate.back() == ' '))
+      candidate.pop_back();
+    std::string cleaned;
+    for (const unsigned char character : candidate) {
+      if (character == '\r' || character == '\b' || character == '\033') {
+        cleaned.clear();
+        continue;
+      }
+      if (character >= 0x20)
+        cleaned.push_back(static_cast<char>(character));
+    }
+    if (!cleaned.empty() && cleaned != "Total:") {
+      line = cleaned.size() > 240 ? cleaned.substr(cleaned.size() - 240) : cleaned;
+      break;
+    }
+    if (start == std::string_view::npos)
+      break;
+    end = start;
+  }
+  return line;
+}
+
+int LastPercent(std::string_view text) {
+  int found = -1;
+  for (std::size_t i = 1; i < text.size(); ++i) {
+    if (text[i] != '%' || !std::isdigit(static_cast<unsigned char>(text[i - 1])))
+      continue;
+    std::size_t begin = i;
+    while (begin > 0 && std::isdigit(static_cast<unsigned char>(text[begin - 1])))
+      --begin;
+    int value = 0;
+    for (std::size_t j = begin; j < i; ++j)
+      value = value * 10 + (text[j] - '0');
+    if (value <= 100)
+      found = value;
+  }
+  const auto progress = text.rfind("\"progress\"");
+  if (progress != std::string_view::npos) {
+    std::size_t i = progress + 10;
+    while (i < text.size() && text[i] != ':' && text[i] != ',')
+      ++i;
+    if (i < text.size() && text[i] == ':')
+      ++i;
+    while (i < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[i])))
+      ++i;
+    if (i < text.size() &&
+        (std::isdigit(static_cast<unsigned char>(text[i])) || text[i] == '.')) {
+      double value = 0;
+      while (i < text.size() && std::isdigit(static_cast<unsigned char>(text[i]))) {
+        value = value * 10 + (text[i] - '0');
+        ++i;
+      }
+      if (i < text.size() && text[i] == '.') {
+        ++i;
+        double place = 0.1;
+        while (i < text.size() &&
+               std::isdigit(static_cast<unsigned char>(text[i]))) {
+          value += (text[i] - '0') * place;
+          place *= 0.1;
+          ++i;
+        }
+      }
+      if (value <= 1.0)
+        value *= 100;
+      if (value >= 0 && value <= 100)
+        found = static_cast<int>(value + 0.5);
+    }
+  }
+  return found;
+}
+
+void WritePullState(const std::string &name, const std::string &image,
+                    const std::string &state, int percent,
+                    const std::string &detail) {
+  const std::string path = PullStatePath();
+  if (path.empty())
+    return;
+  const std::string tmp = path + ".tmp";
+  std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
+  if (!output)
+    return;
+  output << "{\"name\":\"" << JSONEscape(name) << "\",\"image\":\""
+         << JSONEscape(image) << "\",\"state\":\"" << JSONEscape(state)
+         << "\",\"percent\":" << (percent < 0 ? 0 : percent > 100 ? 100 : percent)
+         << ",\"detail\":\"" << JSONEscape(detail) << "\"}";
+  output.close();
+  if (!output)
+    return;
+  std::rename(tmp.c_str(), path.c_str());
+}
+
+std::string ReadPullState() {
+  const std::string path = PullStatePath();
+  if (path.empty())
+    return {};
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    return {};
+  return std::string((std::istreambuf_iterator<char>(input)),
+                     std::istreambuf_iterator<char>());
+}
+
+int RunPull(const std::string &name, const std::string &image) {
+  WritePullState(name, image, "running", 0, "starting importctl");
+  int pipefd[2];
+  if (pipe(pipefd) != 0) {
+    WritePullState(name, image, "failed", 0, std::strerror(errno));
+    return 1;
+  }
+  const pid_t child = fork();
+  if (child < 0) {
+    close(pipefd[0]);
+    close(pipefd[1]);
+    WritePullState(name, image, "failed", 0, std::strerror(errno));
+    return 1;
+  }
+  if (child == 0) {
+    close(pipefd[0]);
+    if (dup2(pipefd[1], STDOUT_FILENO) < 0 ||
+        dup2(pipefd[1], STDERR_FILENO) < 0)
+      _exit(127);
+    close(pipefd[1]);
+    setenv("SYSTEMD_COLORS", "0", 1);
+    setenv("SYSTEMD_URLIFY", "0", 1);
+    execl("/usr/bin/importctl", "importctl", "--class=machine", "pull-oci", "--",
+          image.c_str(), name.c_str(), static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  close(pipefd[1]);
+  const int flags = fcntl(pipefd[0], F_GETFL, 0);
+  if (flags >= 0)
+    fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
+  std::string log;
+  int percent = 0;
+  int status = 0;
+  bool reaped = false;
+  while (!reaped) {
+    struct pollfd pfd = {pipefd[0], POLLIN, 0};
+    const int ready = poll(&pfd, 1, 500);
+    if (ready > 0 && (pfd.revents & POLLIN)) {
+      char buffer[512];
+      const ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
+      if (n > 0) {
+        if (log.size() + static_cast<std::size_t>(n) > 8192)
+          log.erase(0, log.size() + static_cast<std::size_t>(n) - 8192);
+        log.append(buffer, static_cast<std::size_t>(n));
+        const int parsed = LastPercent(log);
+        if (parsed >= 0)
+          percent = parsed;
+        WritePullState(name, image, "running", percent, LastDetailLine(log));
+      }
+    }
+    const pid_t done = waitpid(child, &status, WNOHANG);
+    if (done == child)
+      reaped = true;
+    else if (done < 0) {
+      close(pipefd[0]);
+      WritePullState(name, image, "failed", percent, std::strerror(errno));
+      return 1;
+    }
+  }
+  for (;;) {
+    char buffer[512];
+    const ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
+    if (n > 0) {
+      if (log.size() + static_cast<std::size_t>(n) > 8192)
+        log.erase(0, log.size() + static_cast<std::size_t>(n) - 8192);
+      log.append(buffer, static_cast<std::size_t>(n));
+      continue;
+    }
+    break;
+  }
+  close(pipefd[0]);
+  const int parsed = LastPercent(log);
+  if (parsed >= 0)
+    percent = parsed;
+  const std::string detail = LastDetailLine(log);
+  if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+    WritePullState(name, image, "done", 100, detail.empty() ? "done" : detail);
+    return 0;
+  }
+  WritePullState(name, image, "failed", percent,
+                 detail.empty() ? "importctl failed" : detail);
+  return 1;
+}
+
+std::string ProgressBody() {
+  std::string stored = ReadPullState();
+  std::string name;
+  std::string image;
+  std::string state = "idle";
+  int percent = 0;
+  std::string detail;
+  ObjectString(stored, "name", name);
+  ObjectString(stored, "image", image);
+  ObjectString(stored, "state", state);
+  ObjectString(stored, "detail", detail);
+  std::string_view percent_value;
+  if (FindObjectMember(stored, "percent", percent_value)) {
+    std::size_t position = 0;
+    SkipWhitespace(percent_value, position);
+    int value = 0;
+    while (position < percent_value.size() &&
+           std::isdigit(static_cast<unsigned char>(percent_value[position]))) {
+      value = value * 10 + (percent_value[position] - '0');
+      ++position;
+    }
+    percent = value > 100 ? 100 : value;
+  }
+  std::string transfers;
+  std::string transfer_error;
+  if (RunCommand({"/usr/bin/importctl", "--class=machine", "--json=short",
+                  "--no-pager", "list-transfers"},
+                 transfers, transfer_error)) {
+    const int parsed = LastPercent(transfers);
+    if (parsed >= 0 && (state == "running" || state == "queued" || name.empty()))
+      percent = parsed;
+    if (state == "idle" && parsed >= 0)
+      state = "running";
+  } else if (detail.empty()) {
+    detail = transfer_error;
+  }
+  std::ostringstream body;
+  body << "{\"ok\":true,\"name\":\"" << JSONEscape(name) << "\",\"image\":\""
+       << JSONEscape(image) << "\",\"state\":\"" << JSONEscape(state)
+       << "\",\"percent\":" << percent << ",\"detail\":\"" << JSONEscape(detail)
+       << "\",\"transfers\":\"" << JSONEscape(transfers) << "\"}";
+  return body.str();
+}
+
 int Health() {
   if (!FileExists("/usr/bin/systemd-nspawn") ||
       !FileExists("/usr/bin/importctl") || !FileExists("/usr/bin/machinectl")) {
@@ -471,6 +725,11 @@ bool Controller(std::string &error) {
     return true;
   }
 
+  if (method == "progress") {
+    PrintInvoke(ProgressBody());
+    return true;
+  }
+
   std::string name;
   ObjectString(request, "name", name);
   if (!ValidMachineName(name)) {
@@ -527,9 +786,7 @@ int main(int argc, char **argv) {
     if (!ValidMachineName(argv[2]) || !ValidImageRef(argv[3])) {
       error = "invalid pull name or image reference";
     } else {
-      execl("/usr/bin/importctl", "importctl", "pull-oci", "--", argv[3],
-            argv[2], static_cast<char *>(nullptr));
-      error = std::strerror(errno);
+      return RunPull(argv[2], argv[3]);
     }
   } else {
     error = "usage: onekvm-container --controller|--health|--term|--pull NAME IMAGE";

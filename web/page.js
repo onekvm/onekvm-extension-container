@@ -1,7 +1,7 @@
 (() => {
   const runtime = window.OneKVMPluginUI.v1
   const { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } = runtime.vue
-  const { NAlert, NButton, NInput, NSpace, useMessage } = runtime.naive
+  const { NAlert, NButton, NInput, NProgress, NSpace, useMessage } = runtime.naive
   const namePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
   const labels = runtime.i18n.createMessages({
     'zh-TW': {
@@ -37,6 +37,10 @@
       tooLarge: '清單超過 4 KiB。',
       saved: '清單已儲存。',
       pulled: '拉取已送出。',
+      pulling: '正在拉取',
+      pullDone: '拉取完成',
+      pullFailed: '拉取失敗',
+      pullIdle: '尚未開始拉取。',
       needXterm: '宿主 UI 未提供 xterm.js，請更新 OneKVM UI。',
       needEnabled: '請先啟用擴充，終端服務才會啟動。',
     },
@@ -73,6 +77,10 @@
       tooLarge: '列表超过 4 KiB。',
       saved: '列表已保存。',
       pulled: '拉取已发出。',
+      pulling: '正在拉取',
+      pullDone: '拉取完成',
+      pullFailed: '拉取失败',
+      pullIdle: '还没有开始拉取。',
       needXterm: '宿主 UI 未提供 xterm.js，请更新 OneKVM UI。',
       needEnabled: '请先启用扩展，终端服务才会启动。',
     },
@@ -109,6 +117,10 @@
       tooLarge: 'The list exceeds 4 KiB.',
       saved: 'List saved.',
       pulled: 'Pull requested.',
+      pulling: 'Pulling',
+      pullDone: 'Pull finished',
+      pullFailed: 'Pull failed',
+      pullIdle: 'No pull in progress.',
       needXterm: 'The host UI does not expose xterm.js. Update OneKVM UI.',
       needEnabled: 'Enable the extension first so the terminal service can start.',
     },
@@ -156,6 +168,7 @@
       const error = ref('')
       const hostStatus = ref(null)
       const hostList = ref('')
+      const pull = ref(null)
       const termHost = ref(null)
       const termName = ref('')
       const connecting = ref(false)
@@ -285,11 +298,6 @@
         }
       }
 
-      onBeforeUnmount(() => {
-        unregister()
-        closeTerminal()
-      })
-
       async function refreshStatus() {
         try {
           hostStatus.value = await props.host.invoke('status', {})
@@ -297,8 +305,57 @@
           error.value = reason instanceof Error ? reason.message : String(reason)
         }
       }
-      onMounted(refreshStatus)
+      let pullTimer = null
+      function pullActive(value) {
+        return value && (value.state === 'running' || value.state === 'queued')
+      }
+      function stopPullPoll() {
+        if (pullTimer === null) return
+        window.clearInterval(pullTimer)
+        pullTimer = null
+      }
+      async function refreshPull() {
+        try {
+          const result = await props.host.invoke('progress', {})
+          if (result && result.ok !== false) pull.value = result
+          if (pullActive(pull.value)) startPullPoll()
+          else stopPullPoll()
+        } catch (_) {
+          stopPullPoll()
+        }
+      }
+      function startPullPoll() {
+        if (pullTimer !== null) return
+        pullTimer = window.setInterval(() => { void refreshPull() }, 1000)
+      }
+      function pullStatus(item) {
+        const current = pull.value
+        if (!current || current.name !== item.name.trim()) return null
+        return current
+      }
+      function pullLabel(current) {
+        if (!current || current.state === 'idle') return ''
+        if (current.state === 'done') return labels.pullDone
+        if (current.state === 'failed') return `${labels.pullFailed}${current.detail ? `：${current.detail}` : ''}`
+        const percent = Number.isFinite(current.percent) ? ` ${current.percent}%` : ''
+        return `${labels.pulling}${percent}${current.detail ? ` · ${current.detail}` : ''}`
+      }
+      function pullBarStatus(current) {
+        if (current.state === 'failed') return 'error'
+        if (current.state === 'done') return 'success'
+        return 'default'
+      }
+
+      onMounted(() => {
+        void refreshStatus()
+        void refreshPull()
+      })
       watch(enabled, (value) => { if (!value) closeTerminal() })
+      onBeforeUnmount(() => {
+        unregister()
+        closeTerminal()
+        stopPullPoll()
+      })
 
       function flag(value) {
         return value ? labels.yes : labels.no
@@ -337,6 +394,9 @@
           if (result && result.ok === false && result.error) {
             error.value = result.error
           } else if (method === 'pull') {
+            pull.value = { name, image, state: 'queued', percent: 0, detail: labels.pulled }
+            startPullPoll()
+            void refreshPull()
             message.success(labels.pulled)
           }
         } catch (reason) {
@@ -403,7 +463,7 @@
               }),
               h(NSpace, { size: 'small' }, {
                 default: () => [
-                  h(NButton, { size: 'small', onClick: () => invoke('pull', item), loading: busy.value === `pull-${item.id}` }, { default: () => labels.pull }),
+                  h(NButton, { size: 'small', onClick: () => invoke('pull', item), loading: busy.value === `pull-${item.id}` || pullActive(pullStatus(item)) }, { default: () => labels.pull }),
                   h(NButton, { size: 'small', onClick: () => invoke('start', item), loading: busy.value === `start-${item.id}` }, { default: () => labels.start }),
                   h(NButton, { size: 'small', onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.id}` }, { default: () => labels.stop }),
                   h(NButton, {
@@ -415,6 +475,15 @@
                   h(NButton, { size: 'small', type: 'error', ghost: true, onClick: () => remove(item.id) }, { default: () => labels.remove }),
                 ],
               }),
+              pullStatus(item) && pullStatus(item).state !== 'idle' ? h('div', { class: 'container-pull' }, [
+                h(NProgress, {
+                  percentage: Math.max(0, Math.min(100, Number(pullStatus(item).percent) || 0)),
+                  processing: pullActive(pullStatus(item)),
+                  status: pullBarStatus(pullStatus(item)),
+                  showIndicator: true,
+                }),
+                h('small', pullLabel(pullStatus(item))),
+              ]) : null,
             ]),
           ),
           duplicates.value.size ? h(NAlert, { type: 'error', showIcon: false, style: { marginTop: '8px' } }, { default: () => labels.duplicate }) : null,
@@ -446,6 +515,8 @@
       .container-description { margin: 0; color: var(--n-text-color-3, #888); }
       .container-list { margin-top: 4px; }
       .container-machine { display: grid; gap: 8px; margin-top: 12px; }
+      .container-pull { display: grid; gap: 4px; }
+      .container-pull small { color: var(--n-text-color-3, #888); overflow-wrap: anywhere; }
       .container-host-list { white-space: pre-wrap; font-size: 12px; }
       .container-term header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
       .container-term-host { height: 280px; padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
