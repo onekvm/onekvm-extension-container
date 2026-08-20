@@ -1,15 +1,19 @@
 (() => {
   const runtime = window.OneKVMPluginUI.v1
   const { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } = runtime.vue
-  const { NAlert, NButton, NCheckbox, NInput, NModal, NProgress, NSelect, NSpace, NTag, useMessage } = runtime.naive
+  const {
+    NAlert, NButton, NCheckbox, NEmpty, NInput, NModal, NProgress, NSelect, NSpace, NTag,
+    useDialog, useMessage,
+  } = runtime.naive
   const namePattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
   const pathPattern = /^\/(?!.*\.\.)[^\s\\"]{1,255}$/
   const labels = runtime.i18n.createMessages({
     'zh-TW': {
       title: '容器管理',
-      description: '管理 systemd-nspawn 容器：建立、拉取、啟動、終端、網路與掛載。Cube 約 193 MB RAM，請只用 riscv64 小型映像。',
+      description: '建立、拉取、啟動與連線 systemd-nspawn 容器。Cube 約 193 MB RAM，請只用 riscv64 小型映像。',
       ready: '就緒',
       missing: '缺少',
+      nspawn: 'nspawn',
       listTitle: '容器',
       create: '建立容器',
       edit: '編輯',
@@ -25,10 +29,12 @@
       target: '容器路徑',
       readOnly: '唯讀',
       addMount: '新增掛載',
+      pullNow: '建立後立即拉取',
       confirm: '建立',
       save: '儲存',
       cancel: '取消',
       remove: '刪除',
+      confirmRemove: '刪除容器及其本機映像？',
       pull: '拉取',
       start: '啟動',
       stop: '停止',
@@ -37,12 +43,12 @@
       refresh: '重新整理',
       running: '執行中',
       stopped: '已停止',
+      notPulled: '未拉取',
       empty: '尚未建立容器。',
       invalid: '名稱須為字母或數字開頭，最長 64 字元。',
-      duplicate: '名稱不能重複。',
-      tooLarge: '清單超過 4 KiB。',
-      saved: '已儲存。',
       created: '容器已建立。',
+      updated: '容器已更新。',
+      removed: '容器已刪除。',
       pulled: '拉取已送出。',
       pulling: '正在拉取',
       pullDone: '拉取完成',
@@ -54,9 +60,10 @@
     },
     zh: {
       title: '容器管理',
-      description: '管理 systemd-nspawn 容器：创建、拉取、启动、终端、网络和挂载。Cube 大约 193 MB RAM，请只用 riscv64 小型镜像。',
+      description: '创建、拉取、启动并连接 systemd-nspawn 容器。Cube 大约 193 MB RAM，请只用 riscv64 小型镜像。',
       ready: '就绪',
       missing: '缺少',
+      nspawn: 'nspawn',
       listTitle: '容器',
       create: '创建容器',
       edit: '编辑',
@@ -72,10 +79,12 @@
       target: '容器路径',
       readOnly: '只读',
       addMount: '添加挂载',
+      pullNow: '创建后立即拉取',
       confirm: '创建',
       save: '保存',
       cancel: '取消',
       remove: '删除',
+      confirmRemove: '删除该容器及其本地镜像？',
       pull: '拉取',
       start: '启动',
       stop: '停止',
@@ -84,12 +93,12 @@
       refresh: '刷新',
       running: '运行中',
       stopped: '已停止',
+      notPulled: '未拉取',
       empty: '还没有容器。',
       invalid: '名称须以字母或数字开头，最长 64 字符。',
-      duplicate: '名称不能重复。',
-      tooLarge: '列表超过 4 KiB。',
-      saved: '已保存。',
       created: '容器已创建。',
+      updated: '容器已更新。',
+      removed: '容器已删除。',
       pulled: '拉取已发出。',
       pulling: '正在拉取',
       pullDone: '拉取完成',
@@ -101,9 +110,10 @@
     },
     en: {
       title: 'Container manager',
-      description: 'Create, pull, start, and attach nspawn containers, including host or port-forward networking and bind mounts. The Cube has about 193 MB RAM — use small linux/riscv64 images.',
+      description: 'Create, pull, start, and attach systemd-nspawn containers. The Cube has about 193 MB RAM — use small linux/riscv64 images.',
       ready: 'ready',
       missing: 'missing',
+      nspawn: 'nspawn',
       listTitle: 'Containers',
       create: 'Create container',
       edit: 'Edit',
@@ -119,10 +129,12 @@
       target: 'Container path',
       readOnly: 'Read-only',
       addMount: 'Add mount',
+      pullNow: 'Pull immediately after creating',
       confirm: 'Create',
       save: 'Save',
       cancel: 'Cancel',
       remove: 'Remove',
+      confirmRemove: 'Remove this container and its local image?',
       pull: 'Pull',
       start: 'Start',
       stop: 'Stop',
@@ -131,12 +143,12 @@
       refresh: 'Refresh',
       running: 'Running',
       stopped: 'Stopped',
+      notPulled: 'Not pulled',
       empty: 'No containers yet.',
       invalid: 'Name must start with a letter or digit and be at most 64 characters.',
-      duplicate: 'Names must be unique.',
-      tooLarge: 'The list exceeds 4 KiB.',
-      saved: 'Saved.',
       created: 'Container created.',
+      updated: 'Container updated.',
+      removed: 'Container removed.',
       pulled: 'Pull requested.',
       pulling: 'Pulling',
       pullDone: 'Pull finished',
@@ -158,39 +170,37 @@
     }))
   }
 
-  function parseMachines(value) {
-    try {
-      const parsed = JSON.parse(typeof value === 'string' ? value : '[]')
-      if (!Array.isArray(parsed)) return []
-      return parsed.slice(0, 16).map((item, index) => ({
-        id: `${Date.now()}-${index}-${Math.random()}`,
-        name: typeof item?.name === 'string' ? item.name.slice(0, 64) : '',
-        image: typeof item?.image === 'string' ? item.image.slice(0, 256) : '',
-        network: item?.network === 'port-forward' ? 'port-forward' : 'host',
-        ports: typeof item?.ports === 'string' ? item.ports.slice(0, 128) : '',
-        mounts: parseMounts(item?.mounts),
-      }))
-    } catch (_) {
-      return []
-    }
+  function parseListed(value) {
+    if (!Array.isArray(value)) return []
+    return value.slice(0, 32).map((item) => ({
+      name: typeof item?.name === 'string' ? item.name.slice(0, 64) : '',
+      image: typeof item?.image === 'string' ? item.image.slice(0, 256) : '',
+      network: item?.network === 'port-forward' ? 'port-forward' : 'host',
+      ports: typeof item?.ports === 'string' ? item.ports.slice(0, 128) : '',
+      mounts: parseMounts(item?.mounts),
+      state: item?.state === 'running' || item?.state === 'stopped' ? item.state : 'missing',
+      image_present: item?.image_present === true,
+    })).filter((item) => namePattern.test(item.name))
   }
 
-  function serialized(machines) {
-    return JSON.stringify(machines.map(({ name, image, network, ports, mounts }) => ({
-      name: String(name || '').trim(),
-      image: String(image || '').trim(),
-      network: network === 'port-forward' ? 'port-forward' : 'host',
-      ports: String(ports || '').trim(),
-      mounts: (mounts || []).map((item) => ({
+  function specPayload(draft, pull) {
+    const payload = {
+      name: String(draft.name || '').trim(),
+      image: String(draft.image || '').trim(),
+      network: draft.network === 'port-forward' ? 'port-forward' : 'host',
+      ports: String(draft.ports || '').trim(),
+      mounts: (draft.mounts || []).map((item) => ({
         source: String(item.source || '').trim(),
         target: String(item.target || '').trim(),
         read_only: item.read_only === true,
       })).filter((item) => item.source && item.target),
-    })))
+    }
+    if (typeof pull === 'boolean') payload.pull = pull
+    return payload
   }
 
   function emptyDraft() {
-    return { name: '', image: '', network: 'host', ports: '', mounts: [] }
+    return { name: '', image: '', network: 'host', ports: '', mounts: [], pull: true }
   }
 
   function termWebSocketURL(name, cols, rows) {
@@ -206,14 +216,10 @@
     name: 'ContainerManagerPage',
     props: { host: { type: Object, required: true } },
     setup(props) {
-      const initial = String(props.host.extension.value.settings.machines_json || '[]')
-      const machines = ref(parseMachines(initial))
-      const saved = ref(serialized(machines.value))
-      const saving = ref(false)
+      const machines = ref([])
       const busy = ref('')
       const error = ref('')
       const hostStatus = ref(null)
-      const running = ref([])
       const pulls = ref([])
       const editorOpen = ref(false)
       const editorMode = ref('create')
@@ -222,44 +228,28 @@
       const termName = ref('')
       const connecting = ref(false)
       const message = useMessage()
+      let dialog = null
+      try {
+        dialog = useDialog()
+      } catch (_) {
+        dialog = null
+      }
       const networkOptions = [
         { label: labels.netHost, value: 'host' },
         { label: labels.netForward, value: 'port-forward' },
       ]
-      const duplicates = computed(() => {
-        const seen = new Set()
-        const duplicate = new Set()
-        for (const item of machines.value) {
-          const name = item.name.trim()
-          if (!name) continue
-          if (seen.has(name)) duplicate.add(name)
-          seen.add(name)
-        }
-        return duplicate
-      })
-      const tooLarge = computed(() => new TextEncoder().encode(serialized(machines.value)).byteLength > 4096)
-      const valid = computed(() => !tooLarge.value && machines.value.length <= 16 && duplicates.value.size === 0 &&
-        machines.value.every((item) => namePattern.test(item.name.trim()) && item.image.trim().length > 0 && item.image.trim().length <= 256 &&
-          item.mounts.every((mount) => pathPattern.test(mount.source.trim()) && pathPattern.test(mount.target.trim()))))
-      const dirty = computed(() => serialized(machines.value) !== saved.value)
       const enabled = computed(() => props.host.extension.value.enabled === true)
       const editorValid = computed(() => {
         const draft = editor.value
         const name = draft.name.trim()
         if (!namePattern.test(name) || draft.image.trim().length < 1) return false
-        if (editorMode.value === 'create' && machines.value.some((item) => item.name.trim() === name)) return false
-        return draft.mounts.every((mount) => pathPattern.test(String(mount.source || '').trim()) && pathPattern.test(String(mount.target || '').trim()))
-      })
-      const unregister = props.host.registerSettings({
-        dirty,
-        valid,
-        showHostActions: false,
-        collect: () => ({ machines_json: serialized(machines.value) }),
-        reset: (settings) => {
-          machines.value = parseMachines(settings.machines_json)
-          saved.value = serialized(machines.value)
-          error.value = ''
-        },
+        if (editorMode.value === 'create' && machines.value.some((item) => item.name === name)) return false
+        return draft.mounts.every((mount) => {
+          const source = String(mount.source || '').trim()
+          const target = String(mount.target || '').trim()
+          if (!source && !target) return true
+          return pathPattern.test(source) && pathPattern.test(target)
+        })
       })
 
       let terminal = null
@@ -269,6 +259,7 @@
       let dataDisposable = null
       let resizeDisposable = null
       let pullTimer = null
+      let listTimer = null
 
       function closeTerminal() {
         dataDisposable?.dispose()
@@ -301,12 +292,17 @@
         pullTimer = window.setInterval(() => { void refreshPulls() }, 1000)
       }
       function pullStatus(item) {
-        const name = item.name.trim()
-        return pulls.value.find((entry) => entry.name === name) || null
+        return pulls.value.find((entry) => entry.name === item.name) || null
       }
-      function isRunning(item) {
-        const name = item.name.trim()
-        return running.value.some((entry) => entry.name === name)
+      function stateLabel(item) {
+        if (item.state === 'running') return labels.running
+        if (item.state === 'stopped') return labels.stopped
+        return labels.notPulled
+      }
+      function stateType(item) {
+        if (item.state === 'running') return 'success'
+        if (item.state === 'stopped') return 'default'
+        return 'warning'
       }
       function pullLabel(current) {
         if (!current || current.state === 'idle') return ''
@@ -321,20 +317,6 @@
         return 'default'
       }
 
-      async function persist() {
-        if (!valid.value) return false
-        saving.value = true
-        try {
-          await props.host.saveSettings()
-          saved.value = serialized(machines.value)
-          return true
-        } catch (reason) {
-          error.value = reason instanceof Error ? reason.message : String(reason)
-          return false
-        } finally {
-          saving.value = false
-        }
-      }
       async function refreshStatus() {
         try {
           hostStatus.value = await props.host.invoke('status', {})
@@ -342,12 +324,12 @@
           error.value = reason instanceof Error ? reason.message : String(reason)
         }
       }
-      async function refreshRunning() {
+      async function refreshMachines() {
         try {
           const result = await props.host.invoke('list', {})
-          running.value = Array.isArray(result?.machines) ? result.machines : []
-        } catch (_) {
-          running.value = []
+          machines.value = parseListed(result?.machines)
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
         }
       }
       async function refreshPulls() {
@@ -361,7 +343,7 @@
         }
       }
       async function refreshAll() {
-        await Promise.all([refreshStatus(), refreshRunning(), refreshPulls()])
+        await Promise.all([refreshStatus(), refreshMachines(), refreshPulls()])
       }
 
       function openCreate() {
@@ -372,12 +354,12 @@
       function openEdit(item) {
         editorMode.value = 'edit'
         editor.value = {
-          id: item.id,
           name: item.name,
           image: item.image,
           network: item.network,
           ports: item.ports,
           mounts: item.mounts.map((mount) => ({ ...mount })),
+          pull: false,
         }
         editorOpen.value = true
       }
@@ -386,45 +368,90 @@
         editor.value.mounts.push({ id: `${Date.now()}-${Math.random()}`, source: '', target: '', read_only: false })
       }
       async function commitEditor() {
-        if (!editorValid.value) return
-        const draft = {
-          id: editor.value.id || `${Date.now()}-${Math.random()}`,
-          name: editor.value.name.trim(),
-          image: editor.value.image.trim(),
-          network: editor.value.network === 'port-forward' ? 'port-forward' : 'host',
-          ports: editor.value.ports.trim(),
-          mounts: editor.value.mounts,
+        if (!editorValid.value || busy.value) return
+        if (!enabled.value) {
+          error.value = labels.needEnabled
+          return
         }
-        if (editorMode.value === 'create') machines.value.push(draft)
-        else machines.value = machines.value.map((item) => item.id === draft.id ? draft : item)
-        editorOpen.value = false
-        if (await persist()) message.success(editorMode.value === 'create' ? labels.created : labels.saved)
+        const creating = editorMode.value === 'create'
+        const payload = specPayload(editor.value, creating ? editor.value.pull !== false : undefined)
+        busy.value = creating ? `create-${payload.name}` : `update-${payload.name}`
+        error.value = ''
+        try {
+          const result = await props.host.invoke(creating ? 'create' : 'update', payload)
+          if (result && result.ok === false && result.error) {
+            error.value = result.error
+            return
+          }
+          editorOpen.value = false
+          if (creating && payload.pull) {
+            pulls.value = [...pulls.value.filter((entry) => entry.name !== payload.name), {
+              name: payload.name, image: payload.image, state: 'queued', percent: 0, detail: labels.pulled,
+            }]
+            startPullPoll()
+          }
+          message.success(creating ? labels.created : labels.updated)
+          await refreshMachines()
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
+        } finally {
+          busy.value = ''
+        }
       }
-      async function remove(id) {
-        machines.value = machines.value.filter((item) => item.id !== id)
-        await persist()
+      function confirmRemove(item) {
+        const prompt = `${labels.confirmRemove} ${item.name}`
+        if (dialog && typeof dialog.warning === 'function') {
+          dialog.warning({
+            title: labels.remove,
+            content: prompt,
+            positiveText: labels.remove,
+            negativeText: labels.cancel,
+            onPositiveClick: () => remove(item),
+          })
+          return
+        }
+        if (window.confirm(prompt)) void remove(item)
+      }
+      async function remove(item) {
+        if (!enabled.value) {
+          error.value = labels.needEnabled
+          return
+        }
+        busy.value = `remove-${item.name}`
+        error.value = ''
+        try {
+          if (termName.value === item.name) closeTerminal()
+          const result = await props.host.invoke('remove', { name: item.name, purge: true })
+          if (result && result.error) error.value = result.error
+          else message.success(labels.removed)
+          await refreshMachines()
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : String(reason)
+        } finally {
+          busy.value = ''
+        }
       }
       async function invoke(method, item) {
         const name = item.name.trim()
-        const image = item.image.trim()
         if (!namePattern.test(name) || busy.value) return
         if (!enabled.value) {
           error.value = labels.needEnabled
           return
         }
-        busy.value = `${method}-${item.id}`
+        busy.value = `${method}-${name}`
         error.value = ''
         try {
-          if (dirty.value && !(await persist())) return
-          const payload = method === 'pull' ? { name, image } : { name }
+          const payload = method === 'pull' ? { name, image: item.image.trim() } : { name }
           const result = await props.host.invoke(method, payload)
           if (result && result.ok === false && result.error) error.value = result.error
           else if (method === 'pull') {
-            pulls.value = [...pulls.value.filter((entry) => entry.name !== name), { name, image, state: 'queued', percent: 0, detail: labels.pulled }]
+            pulls.value = [...pulls.value.filter((entry) => entry.name !== name), {
+              name, image: item.image, state: 'queued', percent: 0, detail: labels.pulled,
+            }]
             startPullPoll()
             message.success(labels.pulled)
           }
-          await refreshRunning()
+          await refreshMachines()
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
@@ -485,12 +512,18 @@
         }
       }
 
-      onMounted(refreshAll)
-      watch(enabled, (value) => { if (!value) closeTerminal() })
+      onMounted(() => {
+        void refreshAll()
+        listTimer = window.setInterval(() => { void refreshMachines() }, 3000)
+      })
+      watch(enabled, (value) => {
+        if (!value) closeTerminal()
+        else void refreshAll()
+      })
       onBeforeUnmount(() => {
-        unregister()
         closeTerminal()
         stopPullPoll()
+        if (listTimer !== null) window.clearInterval(listTimer)
       })
 
       function capability(ok, label) {
@@ -509,15 +542,14 @@
           h(NSpace, { size: 'small' }, {
             default: () => [
               h(NButton, { size: 'small', onClick: refreshAll }, { default: () => labels.refresh }),
-              h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 }, { default: () => labels.create }),
+              h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || !enabled.value }, { default: () => labels.create }),
             ],
           }),
         ]),
         error.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => error.value }) : null,
-        tooLarge.value ? h(NAlert, { type: 'warning', showIcon: false }, { default: () => labels.tooLarge }) : null,
         hostStatus.value ? h(NSpace, { size: 'small', class: 'cm-caps' }, {
           default: () => [
-            capability(hostStatus.value.nspawn, labels.nspawn || 'nspawn'),
+            capability(hostStatus.value.nspawn, labels.nspawn),
             capability(hostStatus.value.importctl, 'importctl'),
             capability(hostStatus.value.machinectl, 'machinectl'),
             capability(hostStatus.value.pid_ns, 'PID ns'),
@@ -525,37 +557,46 @@
         }) : null,
         h('article', { class: 'cm-list' }, [
           h('strong', labels.listTitle),
-          machines.value.length === 0 ? h('p', { class: 'cm-copy' }, labels.empty) : machines.value.map((item) => {
-            const pull = pullStatus(item)
-            const live = isRunning(item)
-            return h('div', { key: item.id, class: 'cm-card' }, [
-              h('div', { class: 'cm-card-head' }, [
-                h('div', [
-                  h('div', { class: 'cm-name' }, item.name || labels.name),
-                  h('code', item.image || labels.imagePlaceholder),
-                  h('div', { class: 'cm-meta' }, [
-                    item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
-                    item.mounts.length ? ` · ${item.mounts.length} ${labels.mounts}` : '',
-                  ].join('')),
+          machines.value.length === 0
+            ? h(NEmpty, { description: labels.empty }, {
+              extra: () => h(NButton, { size: 'small', type: 'primary', disabled: !enabled.value, onClick: openCreate }, { default: () => labels.create }),
+            })
+            : machines.value.map((item) => {
+              const pull = pullStatus(item)
+              return h('div', { key: item.name, class: 'cm-card' }, [
+                h('div', { class: 'cm-card-head' }, [
+                  h('div', [
+                    h('div', { class: 'cm-name' }, item.name),
+                    h('code', item.image || labels.imagePlaceholder),
+                    h('div', { class: 'cm-meta' }, [
+                      item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
+                      item.mounts.length ? ` · ${item.mounts.length} ${labels.mounts}` : '',
+                    ].join('')),
+                  ]),
+                  h(NTag, { size: 'small', type: stateType(item) }, { default: () => stateLabel(item) }),
                 ]),
-                h(NTag, { size: 'small', type: live ? 'success' : 'default' }, { default: () => live ? labels.running : labels.stopped }),
-              ]),
-              h(NSpace, { size: 'small', wrap: true }, {
-                default: () => [
-                  h(NButton, { size: 'small', onClick: () => invoke('pull', item), loading: busy.value === `pull-${item.id}` || pullActive(pull) }, { default: () => labels.pull }),
-                  h(NButton, { size: 'small', onClick: () => invoke('start', item), loading: busy.value === `start-${item.id}` }, { default: () => labels.start }),
-                  h(NButton, { size: 'small', onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.id}` }, { default: () => labels.stop }),
-                  h(NButton, { size: 'small', type: termName.value === item.name.trim() ? 'primary' : 'default', loading: connecting.value && termName.value === item.name.trim(), onClick: () => connectTerminal(item) }, { default: () => labels.connect }),
-                  h(NButton, { size: 'small', onClick: () => openEdit(item) }, { default: () => labels.edit }),
-                  h(NButton, { size: 'small', type: 'error', ghost: true, onClick: () => remove(item.id) }, { default: () => labels.remove }),
-                ],
-              }),
-              pull && pull.state !== 'idle' ? h('div', { class: 'cm-pull' }, [
-                h(NProgress, { percentage: Math.max(0, Math.min(100, Number(pull.percent) || 0)), processing: pullActive(pull), status: pullBarStatus(pull), showIndicator: true }),
-                h('small', pullLabel(pull)),
-              ]) : null,
-            ])
-          }),
+                h(NSpace, { size: 'small', wrap: true }, {
+                  default: () => [
+                    h(NButton, { size: 'small', onClick: () => invoke('pull', item), loading: busy.value === `pull-${item.name}` || pullActive(pull) }, { default: () => labels.pull }),
+                    h(NButton, { size: 'small', disabled: item.state === 'missing' && !item.image_present, onClick: () => invoke('start', item), loading: busy.value === `start-${item.name}` }, { default: () => labels.start }),
+                    h(NButton, { size: 'small', disabled: item.state !== 'running', onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.name}` }, { default: () => labels.stop }),
+                    h(NButton, {
+                      size: 'small',
+                      type: termName.value === item.name ? 'primary' : 'default',
+                      disabled: item.state !== 'running',
+                      loading: connecting.value && termName.value === item.name,
+                      onClick: () => connectTerminal(item),
+                    }, { default: () => labels.connect }),
+                    h(NButton, { size: 'small', onClick: () => openEdit(item) }, { default: () => labels.edit }),
+                    h(NButton, { size: 'small', type: 'error', ghost: true, loading: busy.value === `remove-${item.name}`, onClick: () => confirmRemove(item) }, { default: () => labels.remove }),
+                  ],
+                }),
+                pull && pull.state !== 'idle' ? h('div', { class: 'cm-pull' }, [
+                  h(NProgress, { percentage: Math.max(0, Math.min(100, Number(pull.percent) || 0)), processing: pullActive(pull), status: pullBarStatus(pull), showIndicator: true }),
+                  h('small', pullLabel(pull)),
+                ]) : null,
+              ])
+            }),
         ]),
         h('article', { class: 'cm-term' }, [
           h('header', [
@@ -572,10 +613,32 @@
           style: { width: 'min(560px, 92vw)' },
         }, {
           default: () => h('div', { class: 'cm-editor' }, [
-            field(labels.name, h(NInput, { value: editor.value.name, maxlength: 64, placeholder: 'web', 'onUpdate:value': (value) => { editor.value.name = value } })),
-            field(labels.image, h(NInput, { value: editor.value.image, maxlength: 256, placeholder: labels.imagePlaceholder, 'onUpdate:value': (value) => { editor.value.image = value } })),
-            field(labels.network, h(NSelect, { value: editor.value.network, options: networkOptions, 'onUpdate:value': (value) => { editor.value.network = value } })),
-            editor.value.network === 'port-forward' ? field(labels.ports, h(NInput, { value: editor.value.ports, maxlength: 128, placeholder: labels.portsHint, 'onUpdate:value': (value) => { editor.value.ports = value } })) : null,
+            field(labels.name, h(NInput, {
+              value: editor.value.name,
+              maxlength: 64,
+              disabled: editorMode.value === 'edit',
+              placeholder: 'web',
+              'onUpdate:value': (value) => { editor.value.name = value },
+            })),
+            field(labels.image, h(NInput, {
+              value: editor.value.image,
+              maxlength: 256,
+              placeholder: labels.imagePlaceholder,
+              'onUpdate:value': (value) => { editor.value.image = value },
+            })),
+            field(labels.network, h(NSelect, {
+              value: editor.value.network,
+              options: networkOptions,
+              'onUpdate:value': (value) => { editor.value.network = value },
+            })),
+            editor.value.network === 'port-forward'
+              ? field(labels.ports, h(NInput, {
+                value: editor.value.ports,
+                maxlength: 128,
+                placeholder: labels.portsHint,
+                'onUpdate:value': (value) => { editor.value.ports = value },
+              }))
+              : null,
             h('div', { class: 'cm-field' }, [
               h('span', labels.mounts),
               editor.value.mounts.map((mount) => h('div', { key: mount.id, class: 'cm-mount' }, [
@@ -586,13 +649,21 @@
               ])),
               h(NButton, { size: 'small', dashed: true, disabled: editor.value.mounts.length >= 8, onClick: addMount }, { default: () => labels.addMount }),
             ]),
-            h(NSpace, { justify: 'end' }, {
-              default: () => [
-                h(NButton, { onClick: () => { editorOpen.value = false } }, { default: () => labels.cancel }),
-                h(NButton, { type: 'primary', disabled: !editorValid.value, loading: saving.value, onClick: commitEditor }, { default: () => editorMode.value === 'create' ? labels.confirm : labels.save }),
-              ],
-            }),
+            editorMode.value === 'create'
+              ? h(NCheckbox, { checked: editor.value.pull !== false, 'onUpdate:checked': (value) => { editor.value.pull = value } }, { default: () => labels.pullNow })
+              : null,
           ]),
+          footer: () => h(NSpace, { justify: 'end' }, {
+            default: () => [
+              h(NButton, { onClick: () => { editorOpen.value = false } }, { default: () => labels.cancel }),
+              h(NButton, {
+                type: 'primary',
+                disabled: !editorValid.value,
+                loading: busy.value.startsWith('create-') || busy.value.startsWith('update-'),
+                onClick: commitEditor,
+              }, { default: () => editorMode.value === 'create' ? labels.confirm : labels.save }),
+            ],
+          }),
         }),
       ])
     },

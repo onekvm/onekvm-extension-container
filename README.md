@@ -2,8 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
-Loads nspawn-related kernel modules and exposes a settings page for
-systemd-nspawn / `importctl` machines on the OneKVM host.
+Loads nspawn-related kernel modules and exposes a container management
+page for systemd-nspawn / `importctl` machines on the OneKVM host.
 
 > **Packaging:** this repository is source only. Official IPKs and the `.ipks`
 > bundle are built by `onekvm-distro`.
@@ -14,10 +14,13 @@ systemd-nspawn / `importctl` machines on the OneKVM host.
   `modprobe` them before the extension starts (built-in kernels still
   succeed). `loop` and `dm-mod` stay in the base kernel for RAUC and USB MSD.
 - Checks that `systemd-nspawn` and `importctl` exist on the host.
+- Management page: create/list/start/stop/remove machines, with host or
+  port-forward networking and bind mounts. Specs live under extension DATA,
+  not the 4 KiB settings blob.
 - Lists, starts, and stops machines via `machinectl`.
 - Pulls OCI images with `importctl pull-oci` (needs host `systemd-container`
   and `libarchive`).
-- Opens a machine terminal in the settings page. The page calls the host UI
+- Opens a machine terminal on the management page. The page calls the host UI
   `OneKVMPluginUI.v1.xterm` runtime (do not bundle xterm.js) and the
   controller `ensure`s a WebSocket PTY on `term.sock`, proxied at
   `/api/plugins/container/term`. The PTY runs `machinectl shell`.

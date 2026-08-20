@@ -7,6 +7,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <csignal>
@@ -18,6 +19,8 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -280,9 +283,11 @@ bool PidNamespaceAvailable() {
 }
 
 bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
-                std::string &error) {
+                std::string &error, int timeout_seconds = kCommandTimeoutSeconds) {
   if (arguments.empty() || arguments.size() > 8)
     return false;
+  if (timeout_seconds < 1)
+    timeout_seconds = 1;
   int pipefd[2];
   if (pipe(pipefd) != 0) {
     error = std::strerror(errno);
@@ -314,7 +319,7 @@ bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
   if (flags >= 0)
     fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
   output.clear();
-  const std::time_t deadline = std::time(nullptr) + kCommandTimeoutSeconds;
+  const std::time_t deadline = std::time(nullptr) + timeout_seconds;
   int status = 0;
   bool reaped = false;
   while (!reaped) {
@@ -415,6 +420,34 @@ std::string NspawnDir() {
   if (directory.empty())
     return {};
   return directory + "/nspawn";
+}
+
+std::string MachinesDir() {
+  const std::string directory = DataDir();
+  if (directory.empty())
+    return {};
+  return directory + "/machines";
+}
+
+std::string SpecPath(const std::string &name) {
+  const std::string directory = MachinesDir();
+  if (directory.empty() || name.empty())
+    return {};
+  return directory + "/" + name + ".json";
+}
+
+bool ReadFile(const std::string &path, std::string &body) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input)
+    return false;
+  body.assign((std::istreambuf_iterator<char>(input)),
+              std::istreambuf_iterator<char>());
+  return true;
+}
+
+bool PathExists(const std::string &path) {
+  struct stat info {};
+  return stat(path.c_str(), &info) == 0;
 }
 
 bool EnsureDirectory(const std::string &path) {
@@ -653,16 +686,238 @@ MachineSpec ParseMachineObject(std::string_view object) {
   return spec;
 }
 
-bool FindSavedMachine(std::string_view machines_json, std::string_view name,
-                      MachineSpec &spec) {
-  for (const std::string_view object : JsonArrayObjects(machines_json)) {
-    MachineSpec candidate = ParseMachineObject(object);
-    if (candidate.name == name) {
-      spec = candidate;
-      return true;
+std::string SerializeSpec(const MachineSpec &spec) {
+  std::ostringstream body;
+  body << "{\"name\":\"" << JSONEscape(spec.name) << "\",\"image\":\""
+       << JSONEscape(spec.image) << "\",\"network\":\""
+       << JSONEscape(spec.network == "port-forward" ? "port-forward" : "host")
+       << "\",\"ports\":\"" << JSONEscape(spec.ports) << "\",\"mounts\":[";
+  bool first = true;
+  for (const MachineMount &mount : spec.mounts) {
+    if (!first)
+      body << ',';
+    first = false;
+    body << "{\"source\":\"" << JSONEscape(mount.source) << "\",\"target\":\""
+         << JSONEscape(mount.target)
+         << "\",\"read_only\":" << (mount.read_only ? "true" : "false") << '}';
+  }
+  body << "]}";
+  return body.str();
+}
+
+bool WriteSpec(const MachineSpec &spec) {
+  if (!EnsureDirectory(MachinesDir()))
+    return false;
+  const std::string path = SpecPath(spec.name);
+  if (path.empty())
+    return false;
+  const std::string tmp = path + ".tmp";
+  std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
+  if (!output)
+    return false;
+  output << SerializeSpec(spec);
+  output.close();
+  if (!output) {
+    unlink(tmp.c_str());
+    return false;
+  }
+  if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+    unlink(tmp.c_str());
+    return false;
+  }
+  return true;
+}
+
+bool LoadSpec(const std::string &name, MachineSpec &spec) {
+  std::string body;
+  if (!ReadFile(SpecPath(name), body))
+    return false;
+  spec = ParseMachineObject(body);
+  spec.name = name;
+  return ValidMachineName(spec.name);
+}
+
+std::vector<MachineSpec> ListSavedSpecs() {
+  std::vector<MachineSpec> specs;
+  const std::string directory = MachinesDir();
+  if (directory.empty())
+    return specs;
+  DIR *dir = opendir(directory.c_str());
+  if (dir == nullptr)
+    return specs;
+  while (const dirent *entry = readdir(dir)) {
+    const std::string filename = entry->d_name;
+    if (filename.size() < 6 ||
+        filename.compare(filename.size() - 5, 5, ".json") != 0)
+      continue;
+    MachineSpec spec;
+    const std::string name = filename.substr(0, filename.size() - 5);
+    if (!LoadSpec(name, spec))
+      continue;
+    specs.push_back(spec);
+    if (specs.size() >= 16)
+      break;
+  }
+  closedir(dir);
+  std::sort(specs.begin(), specs.end(),
+            [](const MachineSpec &left, const MachineSpec &right) {
+              return left.name < right.name;
+            });
+  return specs;
+}
+
+bool ValidPorts(std::string_view ports) {
+  if (ports.empty())
+    return true;
+  if (ports.size() > 128)
+    return false;
+  std::size_t begin = 0;
+  int count = 0;
+  while (begin < ports.size()) {
+    const std::size_t comma = ports.find(',', begin);
+    std::string token = std::string(ports.substr(
+        begin, comma == std::string_view::npos ? std::string_view::npos
+                                               : comma - begin));
+    while (!token.empty() && token.front() == ' ')
+      token.erase(token.begin());
+    while (!token.empty() && token.back() == ' ')
+      token.pop_back();
+    if (!token.empty()) {
+      if (!ValidPortToken(token) || count >= 8)
+        return false;
+      ++count;
+    }
+    if (comma == std::string_view::npos)
+      break;
+    begin = comma + 1;
+  }
+  return true;
+}
+
+bool ValidSpec(const MachineSpec &spec, std::string &error) {
+  if (!ValidMachineName(spec.name)) {
+    error = "machine name must be 1-64 letters, digits, '-' or '_'";
+    return false;
+  }
+  if (!ValidImageRef(spec.image)) {
+    error = "OCI image reference is empty or contains control characters";
+    return false;
+  }
+  if (spec.network != "host" && spec.network != "port-forward") {
+    error = "network must be host or port-forward";
+    return false;
+  }
+  if (!ValidPorts(spec.ports)) {
+    error = "ports must be a comma-separated list such as 8080:80,443:443";
+    return false;
+  }
+  if (spec.mounts.size() > 8) {
+    error = "at most 8 bind mounts are allowed";
+    return false;
+  }
+  return true;
+}
+
+void RemoveNspawnFiles(const std::string &name) {
+  const std::string paths[] = {
+      NspawnDir() + "/" + name + ".nspawn",
+      "/var/lib/machines/" + name + ".nspawn",
+      "/etc/systemd/nspawn/" + name + ".nspawn",
+  };
+  for (const std::string &path : paths) {
+    if (!path.empty())
+      unlink(path.c_str());
+  }
+}
+
+void RemovePullState(const std::string &name) {
+  const std::string path = PullStatePath(name);
+  if (!path.empty())
+    unlink(path.c_str());
+}
+
+void MigrateSettings(std::string_view input) {
+  if (!EnsureDirectory(MachinesDir()))
+    return;
+  const std::string marker = MachinesDir() + "/.migrated";
+  if (PathExists(marker))
+    return;
+  if (ListSavedSpecs().empty()) {
+    std::string_view settings;
+    std::string machines_json;
+    if (FindObjectMember(input, "settings", settings))
+      ObjectString(settings, "machines_json", machines_json);
+    for (const std::string_view object : JsonArrayObjects(machines_json)) {
+      MachineSpec spec = ParseMachineObject(object);
+      std::string spec_error;
+      if (!ValidSpec(spec, spec_error))
+        continue;
+      WriteSpec(spec);
     }
   }
-  return false;
+  const std::string tmp = marker + ".tmp";
+  std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
+  if (!output)
+    return;
+  output << "1\n";
+  output.close();
+  if (!output || std::rename(tmp.c_str(), marker.c_str()) != 0)
+    unlink(tmp.c_str());
+}
+
+std::set<std::string> MachineNamesFromCommand(
+    const std::vector<std::string> &command) {
+  std::set<std::string> names;
+  std::string output;
+  std::string command_error;
+  RunCommand(command, output, command_error, 3);
+  for (const std::string_view object : JsonArrayObjects(output)) {
+    std::string name;
+    ObjectString(object, "machine", name);
+    if (name.empty())
+      ObjectString(object, "name", name);
+    if (name.empty())
+      ObjectString(object, "image", name);
+    if (ValidMachineName(name))
+      names.insert(name);
+  }
+  if (!names.empty())
+    return names;
+  std::istringstream lines(output);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (line.empty() || line.compare(0, 7, "MACHINE") == 0 ||
+        line.compare(0, 5, "IMAGE") == 0 || line.compare(0, 2, "No") == 0)
+      continue;
+    std::string name;
+    for (const unsigned char character : line) {
+      if (std::isspace(character))
+        break;
+      name.push_back(static_cast<char>(character));
+    }
+    if (ValidMachineName(name))
+      names.insert(name);
+  }
+  return names;
+}
+
+bool ImagePresent(const std::string &name, const std::set<std::string> &images) {
+  if (images.count(name) != 0)
+    return true;
+  return PathExists("/var/lib/machines/" + name) ||
+         PathExists("/var/lib/machines/" + name + ".raw") ||
+         PathExists("/var/lib/machines/" + name + ".tar");
+}
+
+void PrintQueuePull(const MachineSpec &spec) {
+  WritePullState(spec.name, spec.image, "queued", 0, "queued");
+  std::cout << "{\"actions\":[{\"type\":\"ensure\",\"name\":\""
+            << PullInstanceName(spec.name)
+            << "\",\"command\":[\"bin/onekvm-container\",\"--pull\",\""
+            << JSONEscape(spec.name) << "\",\"" << JSONEscape(spec.image)
+            << "\"],\"restart\":\"no\"}],\"response\":{\"ok\":true,"
+               "\"queued\":true,\"name\":\""
+            << JSONEscape(spec.name) << "\"}}";
 }
 
 std::string WriteNspawnFile(const MachineSpec &spec) {
@@ -849,57 +1104,53 @@ std::string ProgressBody() {
 }
 
 std::string ListBody() {
-  std::string output;
-  std::string command_error;
-  const bool json_ok = RunCommand(
-      {"/usr/bin/machinectl", "list", "--no-pager", "--json=short"}, output,
-      command_error);
-  if (!json_ok)
-    RunCommand({"/usr/bin/machinectl", "list", "--no-pager"}, output,
-               command_error);
+  const std::vector<MachineSpec> specs = ListSavedSpecs();
+  const std::set<std::string> running = MachineNamesFromCommand(
+      {"/usr/bin/machinectl", "list", "--no-pager", "--json=short"});
+  const std::set<std::string> images = MachineNamesFromCommand(
+      {"/usr/bin/machinectl", "list-images", "--no-pager", "--json=short"});
+  std::map<std::string, MachineSpec> by_name;
+  std::set<std::string> names;
+  for (const MachineSpec &spec : specs) {
+    by_name[spec.name] = spec;
+    names.insert(spec.name);
+  }
+  for (const std::string &name : running)
+    names.insert(name);
+  for (const std::string &name : images)
+    names.insert(name);
   std::ostringstream body;
   body << "{\"ok\":true,\"machines\":[";
   bool first = true;
-  for (const std::string_view object : JsonArrayObjects(output)) {
-    std::string name;
-    std::string class_name;
-    std::string service;
-    ObjectString(object, "machine", name);
-    if (name.empty())
-      ObjectString(object, "name", name);
-    ObjectString(object, "class", class_name);
-    ObjectString(object, "service", service);
-    if (!ValidMachineName(name))
+  std::size_t count = 0;
+  for (const std::string &name : names) {
+    if (count >= 32)
+      break;
+    MachineSpec spec;
+    spec.name = name;
+    spec.network = "host";
+    const auto found = by_name.find(name);
+    if (found != by_name.end())
+      spec = found->second;
+    if (spec.image.empty())
+      spec.image = name;
+    const bool image_present = ImagePresent(name, images);
+    const char *state = "missing";
+    if (running.count(name) != 0)
+      state = "running";
+    else if (image_present)
+      state = "stopped";
+    std::string json = SerializeSpec(spec);
+    if (json.size() < 2 || json.back() != '}')
       continue;
+    json.pop_back();
     if (!first)
       body << ',';
     first = false;
-    body << "{\"name\":\"" << JSONEscape(name) << "\",\"class\":\""
-         << JSONEscape(class_name) << "\",\"service\":\""
-         << JSONEscape(service) << "\",\"state\":\"running\"}";
-  }
-  if (first && output.find("No machines") == std::string::npos) {
-    std::istringstream lines(output);
-    std::string line;
-    while (std::getline(lines, line)) {
-      if (line.empty() || line.compare(0, 7, "MACHINE") == 0 ||
-          line.compare(0, 2, "No") == 0)
-        continue;
-      std::string name;
-      for (const unsigned char character : line) {
-        if (std::isspace(character))
-          break;
-        name.push_back(static_cast<char>(character));
-      }
-      if (!ValidMachineName(name))
-        continue;
-      if (!first)
-        body << ',';
-      first = false;
-      body << "{\"name\":\"" << JSONEscape(name)
-           << "\",\"class\":\"container\",\"service\":\"systemd-nspawn\","
-              "\"state\":\"running\"}";
-    }
+    ++count;
+    body << json << ",\"state\":\"" << state
+         << "\",\"image_present\":" << (image_present ? "true" : "false")
+         << '}';
   }
   body << "]}";
   return body.str();
@@ -960,6 +1211,7 @@ bool Controller(std::string &error) {
   ObjectString(input, "method", method);
   std::string_view request;
   FindObjectMember(input, "request", request);
+  MigrateSettings(input);
 
   if (method == "status") {
     const bool nspawn = FileExists("/usr/bin/systemd-nspawn");
@@ -986,6 +1238,48 @@ bool Controller(std::string &error) {
     return true;
   }
 
+  if (method == "create" || method == "update") {
+    MachineSpec spec = ParseMachineObject(request);
+    std::string spec_error;
+    if (!ValidSpec(spec, spec_error)) {
+      error = spec_error;
+      return false;
+    }
+    const std::vector<MachineSpec> existing = ListSavedSpecs();
+    bool found = false;
+    for (const MachineSpec &item : existing) {
+      if (item.name == spec.name)
+        found = true;
+    }
+    if (method == "create") {
+      if (found) {
+        PrintInvoke("{\"ok\":false,\"error\":\"machine already exists\"}");
+        return true;
+      }
+      if (existing.size() >= 16) {
+        error = "at most 16 machines are allowed";
+        return false;
+      }
+    } else if (!found) {
+      PrintInvoke("{\"ok\":false,\"error\":\"machine not found\"}");
+      return true;
+    }
+    if (!WriteSpec(spec)) {
+      error = "cannot write machine spec";
+      return false;
+    }
+    const std::string nspawn_path = WriteNspawnFile(spec);
+    bool pull = method == "create";
+    ObjectBool(request, "pull", pull);
+    if (pull) {
+      PrintQueuePull(spec);
+      return true;
+    }
+    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(spec.name) +
+                "\",\"nspawn\":\"" + JSONEscape(nspawn_path) + "\"}");
+    return true;
+  }
+
   std::string name;
   ObjectString(request, "name", name);
   if (!ValidMachineName(name)) {
@@ -993,15 +1287,34 @@ bool Controller(std::string &error) {
     return false;
   }
 
+  if (method == "remove") {
+    std::string output;
+    std::string command_error;
+    RunCommand({"/usr/bin/machinectl", "stop", name}, output, command_error, 4);
+    bool purge = true;
+    ObjectBool(request, "purge", purge);
+    std::string remove_error;
+    if (purge && !RunCommand({"/usr/bin/machinectl", "remove", name}, output,
+                             command_error, 4))
+      remove_error = command_error;
+    unlink(SpecPath(name).c_str());
+    RemoveNspawnFiles(name);
+    RemovePullState(name);
+    if (!remove_error.empty()) {
+      PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) +
+                  "\",\"purged\":false,\"error\":\"" +
+                  JSONEscape(remove_error) + "\"}");
+      return true;
+    }
+    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) + "\"}");
+    return true;
+  }
+
   if (method == "start" || method == "stop") {
     MachineSpec spec;
     spec.name = name;
     spec.network = "host";
-    std::string_view settings;
-    std::string machines_json;
-    if (FindObjectMember(input, "settings", settings))
-      ObjectString(settings, "machines_json", machines_json);
-    FindSavedMachine(machines_json, name, spec);
+    LoadSpec(name, spec);
     spec.name = name;
     std::string nspawn_path;
     if (method == "start")
@@ -1021,32 +1334,22 @@ bool Controller(std::string &error) {
   }
 
   if (method == "pull") {
+    MachineSpec spec;
+    spec.name = name;
+    spec.network = "host";
+    LoadSpec(name, spec);
+    spec.name = name;
     std::string image;
     ObjectString(request, "image", image);
-    if (!ValidImageRef(image)) {
+    if (!image.empty())
+      spec.image = image;
+    if (!ValidImageRef(spec.image)) {
       error = "OCI image reference is empty or contains control characters";
       return false;
     }
-    MachineSpec spec;
-    spec.name = name;
-    spec.image = image;
-    spec.network = "host";
-    std::string_view settings;
-    std::string machines_json;
-    if (FindObjectMember(input, "settings", settings))
-      ObjectString(settings, "machines_json", machines_json);
-    FindSavedMachine(machines_json, name, spec);
-    spec.name = name;
-    spec.image = image;
+    WriteSpec(spec);
     WriteNspawnFile(spec);
-    WritePullState(name, image, "queued", 0, "queued");
-    std::cout << "{\"actions\":[{\"type\":\"ensure\",\"name\":\""
-              << PullInstanceName(name)
-              << "\",\"command\":[\"bin/onekvm-container\",\"--pull\",\""
-              << JSONEscape(name) << "\",\"" << JSONEscape(image)
-              << "\"],\"restart\":\"no\"}],\"response\":{\"ok\":true,"
-                 "\"queued\":true,\"name\":\""
-              << JSONEscape(name) << "\"}}";
+    PrintQueuePull(spec);
     return true;
   }
 

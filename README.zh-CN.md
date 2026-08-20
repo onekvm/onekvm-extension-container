@@ -2,8 +2,8 @@
 
 [English](README.md) | 简体中文
 
-加载 nspawn 相关内核模块，并在 OneKVM 上管理 systemd-nspawn / `importctl`
-机器。
+加载 nspawn 相关内核模块，并在 OneKVM 上提供 systemd-nspawn / `importctl`
+容器管理页。
 
 > **打包：** 本仓库只有源码。正式 IPK 和 `.ipks` 包由 `onekvm-distro` 构建。
 
@@ -13,10 +13,12 @@
   （编进内核时也会成功）。`loop` 和 `dm-mod` 留在基础内核里，给 RAUC 和
   USB MSD 用。
 - 检查主机是否有 `systemd-nspawn` 和 `importctl`。
+- 管理页：创建/列表/启动/停止/删除容器，支持 host 或端口转发，以及绑定挂载。
+  规格写在扩展 DATA 目录，不占用 4 KiB 设置。
 - 用 `machinectl` 列出、启动、停止机器。
 - 用 `importctl pull-oci` 拉取 OCI 镜像（需要主机 `systemd-container` 和
   `libarchive`）。
-- 设置页里的容器终端调用宿主 UI 打包的 xterm.js
+- 管理页里的容器终端调用宿主 UI 打包的 xterm.js
   （`OneKVMPluginUI.v1.xterm.load()`），经 session WebSocket
   `/api/plugins/container/term` 接到 `machinectl shell`。
 

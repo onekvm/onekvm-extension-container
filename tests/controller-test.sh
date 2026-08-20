@@ -32,6 +32,53 @@ if printf '%s' '{"event":"invoke","extension_id":"container","method":"start","r
   exit 1
 fi
 
+data="$build/data"
+mkdir -p "$data"
+export ONEKVM_EXTENSION_DATA="$data"
+
+create=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"create","request":{"name":"web","image":"docker.io/library/alpine:latest","network":"host","ports":"","mounts":[],"pull":false}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$create" | grep -q '"ok":true'
+test -f "$data/machines/web.json"
+
+listed=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"list"}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$listed" | grep -q '"name":"web"'
+printf '%s' "$listed" | grep -q '"network":"host"'
+
+updated=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"update","request":{"name":"web","image":"docker.io/library/alpine:latest","network":"port-forward","ports":"8080:80","mounts":[{"source":"/tmp/data","target":"/data","read_only":true}],"pull":false}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$updated" | grep -q '"ok":true'
+grep -q 'port-forward' "$data/machines/web.json"
+grep -q '8080:80' "$data/nspawn/web.nspawn" || grep -q 'Port=' "$data/nspawn/web.nspawn"
+
+duplicate=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"create","request":{"name":"web","image":"docker.io/library/alpine:latest","network":"host","pull":false}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$duplicate" | grep -q 'already exists'
+
+removed=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"remove","request":{"name":"web","purge":true}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$removed" | grep -q '"ok":true'
+test ! -f "$data/machines/web.json"
+
+legacy="$build/legacy"
+mkdir -p "$legacy"
+export ONEKVM_EXTENSION_DATA="$legacy"
+migrated=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"list","settings":{"machines_json":"[{\"name\":\"legacy\",\"image\":\"docker.io/library/alpine:latest\",\"network\":\"host\"}]"}}' |
+  "$build/onekvm-container" --controller)
+printf '%s' "$migrated" | grep -q '"name":"legacy"'
+test -f "$legacy/machines/legacy.json"
+test -f "$legacy/machines/.migrated"
+printf '%s' '{"event":"invoke","extension_id":"container","method":"remove","request":{"name":"legacy","purge":true}}' |
+  "$build/onekvm-container" --controller >/dev/null
+resurrected=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"list","settings":{"machines_json":"[{\"name\":\"legacy\",\"image\":\"docker.io/library/alpine:latest\",\"network\":\"host\"}]"}}' |
+  "$build/onekvm-container" --controller)
+if printf '%s' "$resurrected" | grep -q '"name":"legacy"'; then
+  echo "deleted machine was resurrected from settings" >&2
+  exit 1
+fi
+test ! -f "$legacy/machines/legacy.json"
+
 if "$build/onekvm-container" --term; then
   echo "term server started without ONEKVM_EXTENSION_SOCKET" >&2
   exit 1

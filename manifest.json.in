@@ -53,7 +53,7 @@
     "runtime": "executable",
     "entrypoint": "bin/onekvm-container",
     "arguments": ["--controller"],
-    "timeout_seconds": 8
+    "timeout_seconds": 20
   },
   "routes": [
     {"path": "term", "backend": "unix", "socket": "term.sock", "auth": "session"}
@@ -62,6 +62,9 @@
     "status": {"available_when_disabled": true},
     "list": {},
     "progress": {},
+    "create": {},
+    "update": {},
+    "remove": {},
     "start": {},
     "stop": {},
     "pull": {}
@@ -73,13 +76,14 @@
     "properties": {
       "machines_json": {
         "type": "string",
-        "title": "Saved machines",
+        "title": "Legacy machine list",
         "default": "[]",
         "maxLength": 4096,
+        "readOnly": true,
         "i18n": {
-          "default": "Saved machines",
-          "zh": "已保存的机器",
-          "zh-TW": "已儲存的機器"
+          "default": "Legacy machine list",
+          "zh": "旧版机器列表",
+          "zh-TW": "舊版機器清單"
         }
       }
     }
