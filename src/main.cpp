@@ -986,7 +986,8 @@ bool ImagePresent(const std::string &name, const std::set<std::string> &images) 
     return true;
   return PathExists("/var/lib/machines/" + name) ||
          PathExists("/var/lib/machines/" + name + ".raw") ||
-         PathExists("/var/lib/machines/" + name + ".tar");
+         PathExists("/var/lib/machines/" + name + ".tar") ||
+         PathExists("/var/lib/machines/" + name + ".mstack");
 }
 
 std::string NspawnWarning(const std::string &nspawn_path) {
@@ -1035,7 +1036,7 @@ void PrintQueueImagePull(const std::string &name, const std::string &image) {
 
 std::string WriteNspawnFile(const MachineSpec &spec) {
   std::ostringstream body;
-  body << "[Exec]\nBoot=yes\n\n[Network]\n";
+  body << "[Exec]\nBoot=yes\nPrivateUsers=no\n\n[Network]\n";
   if (spec.network == "port-forward") {
     body << "Private=yes\nVirtualEthernet=yes\n";
     std::string ports = spec.ports;

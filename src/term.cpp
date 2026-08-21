@@ -306,10 +306,47 @@ int OpenPty(int cols, int rows) {
   return master;
 }
 
+std::string MachineLeader(const std::string &name) {
+  int pipefd[2];
+  if (pipe(pipefd) != 0)
+    return {};
+  const pid_t child = fork();
+  if (child < 0) {
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return {};
+  }
+  if (child == 0) {
+    close(pipefd[0]);
+    if (dup2(pipefd[1], STDOUT_FILENO) < 0)
+      _exit(127);
+    close(pipefd[1]);
+    execl(kMachineCtl, "machinectl", "show", "-p", "Leader", "--value",
+          name.c_str(), static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  close(pipefd[1]);
+  char buffer[64];
+  const ssize_t n = read(pipefd[0], buffer, sizeof(buffer) - 1);
+  close(pipefd[0]);
+  int status = 0;
+  waitpid(child, &status, 0);
+  if (n <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    return {};
+  buffer[n] = 0;
+  std::string pid;
+  for (ssize_t i = 0; i < n; ++i) {
+    if (buffer[i] >= '0' && buffer[i] <= '9')
+      pid.push_back(buffer[i]);
+  }
+  return pid;
+}
+
 bool SpawnShell(int master, const std::string &name) {
   const char *slave_path = ptsname(master);
   if (slave_path == nullptr)
     return false;
+  const std::string leader = MachineLeader(name);
   const pid_t child = fork();
   if (child < 0)
     return false;
@@ -328,6 +365,9 @@ bool SpawnShell(int master, const std::string &name) {
     close(slave);
   close(master);
   setenv("TERM", "xterm-256color", 1);
+  if (!leader.empty())
+    execl("/usr/bin/nsenter", "nsenter", "-t", leader.c_str(), "-m", "-u", "-i",
+          "-n", "-p", "/bin/sh", static_cast<char *>(nullptr));
   execl(kMachineCtl, "machinectl", "shell", "--quiet", name.c_str(),
         static_cast<char *>(nullptr));
   _exit(127);
