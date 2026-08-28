@@ -2,8 +2,8 @@
 
 [English](README.md) | 简体中文
 
-加载 nspawn 相关内核模块，并在 OneKVM 上提供 systemd-nspawn / `importctl`
-容器管理页。
+在 OneKVM 上运行 OCI 镜像。加载 nspawn 相关内核模块，并提供 systemd-nspawn /
+`importctl` 管理页。
 
 > **打包：** 本仓库只有源码。正式 IPK 和 `.ipks` 包由 `onekvm-distro` 构建。
 

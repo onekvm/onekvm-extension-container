@@ -4,15 +4,15 @@
   "i18n": {
     "default": {
       "name": "Containers",
-      "description": "Loads nspawn kernel modules and manages systemd-nspawn OCI/tar machines on the OneKVM host."
+      "description": "Run OCI images."
     },
     "zh": {
       "name": "容器",
-      "description": "加载 nspawn 内核模块，并在 OneKVM 主机上管理 systemd-nspawn OCI/tar 机器。"
+      "description": "可运行 OCI 镜像。"
     },
     "zh-TW": {
       "name": "容器",
-      "description": "載入 nspawn 核心模組，並在 OneKVM 主機上管理 systemd-nspawn OCI/tar 機器。"
+      "description": "可執行 OCI 映像。"
     }
   },
   "version": "@VERSION@",

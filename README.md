@@ -2,8 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
-Loads nspawn-related kernel modules and exposes a container management
-page for systemd-nspawn / `importctl` machines on the OneKVM host.
+Run OCI images on OneKVM. Loads nspawn-related kernel modules and exposes
+a systemd-nspawn / `importctl` management page.
 
 > **Packaging:** this repository is source only. Official IPKs and the `.ipks`
 > bundle are built by `onekvm-distro`.
