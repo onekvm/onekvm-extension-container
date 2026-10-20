@@ -4,15 +4,15 @@
   "i18n": {
     "default": {
       "name": "Containers",
-      "description": "Run OCI images."
+      "description": "Pull images and run containers on this device."
     },
     "zh": {
       "name": "容器",
-      "description": "可运行 OCI 镜像。"
+      "description": "在本机拉取镜像并运行容器。"
     },
     "zh-TW": {
       "name": "容器",
-      "description": "可執行 OCI 映像。"
+      "description": "在本機拉取映像並執行容器。"
     }
   },
   "version": "@VERSION@",

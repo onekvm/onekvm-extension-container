@@ -1,7 +1,7 @@
 SUMMARY = "OneKVM systemd-nspawn / OCI container extension"
 LICENSE = "GPL-3.0-only"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=1ebbd3e34237af26da5dc08a4e440464"
-PR = "r1"
+PR = "r2"
 
 ONEKVM_COMPONENT_GIT_URI ??= "git://github.com/onekvm/onekvm-extension-container.git;protocol=https;branch=main"
 ONEKVM_COMPONENT_SRCREV ??= ""
@@ -22,4 +22,4 @@ EXTRA_OECMAKE += " \
 
 # systemd-container stays a host/system package (not an IPKS platform
 # dependency). The plugin-manager inspector would reject it as Depends.
-RDEPENDS:${PN}:append:onekvm-nanokvm = " onekvm-kernel-module-container"
+RDEPENDS:${PN} += "onekvm-kernel-module-container"

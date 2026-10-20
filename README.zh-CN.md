@@ -2,10 +2,11 @@
 
 [English](README.md) | 简体中文
 
-在 OneKVM 上运行 OCI 镜像。加载 nspawn 相关内核模块，并提供 systemd-nspawn /
-`importctl` 管理页。
+在本机拉取镜像并运行容器。扩展会加载 nspawn 相关辅助模块，并提供
+systemd-nspawn / `importctl` 管理页。
 
 > **打包：** 本仓库只有源码。正式 IPK 和 `.ipks` 包由 `onekvm-distro` 构建。
+>
 
 ## 功能
 
@@ -28,7 +29,7 @@
 
 ## 内核模块 IPK
 
-NanoKVM 把可加载模块打成 `onekvm-kernel-module-container`。配方
+OneKVM 把可加载 nspawn 辅助模块打成 `onekvm-kernel-module-container`。配方
 `onekvm-extension-container-ipks` 把它和扩展打进 `onekvm-ipks` v1 包，供插件
 管理器上传。
 

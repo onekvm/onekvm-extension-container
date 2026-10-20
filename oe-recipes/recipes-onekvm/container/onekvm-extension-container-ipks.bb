@@ -1,7 +1,7 @@
 SUMMARY = "IPKS bundle of the container extension and nspawn kernel modules"
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
-PR = "r1"
+PR = "r2"
 
 SRC_URI = "file://pack-ipks.py"
 S = "${UNPACKDIR}"
@@ -47,6 +47,6 @@ python do_deploy() {
 
 addtask deploy after do_unpack before do_build
 
-COMPATIBLE_MACHINE = "^onekvm-nanokvm$"
+COMPATIBLE_MACHINE = "^onekvm-"
 PACKAGE_ARCH = "${MACHINE_ARCH}"
 ALLOW_EMPTY:${PN} = "1"

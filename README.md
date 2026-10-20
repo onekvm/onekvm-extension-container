@@ -2,11 +2,12 @@
 
 [简体中文](README.zh-CN.md)
 
-Run OCI images on OneKVM. Loads nspawn-related kernel modules and exposes
-a systemd-nspawn / `importctl` management page.
+Pull images and run containers on this device. The extension loads nspawn
+helpers and exposes a systemd-nspawn / `importctl` management page.
 
 > **Packaging:** this repository is source only. Official IPKs and the `.ipks`
 > bundle are built by `onekvm-distro`.
+>
 
 ## What it does
 
@@ -32,9 +33,10 @@ The extension process is sandboxed. Container runtimes stay in host
 
 ## Kernel module IPKs
 
-NanoKVM ships loadable modules as `onekvm-kernel-module-container`. The
-OpenEmbedded recipe `onekvm-extension-container-ipks` packs that IPK with the
-extension into an `onekvm-ipks` v1 bundle for plugin-manager upload.
+OneKVM ships loadable nspawn helpers as `onekvm-kernel-module-container`.
+The OpenEmbedded recipe `onekvm-extension-container-ipks` packs that IPK
+with the extension into an `onekvm-ipks` v1 bundle for plugin-manager
+upload.
 
 ## License
 
