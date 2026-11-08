@@ -23,6 +23,12 @@ helpers and exposes a systemd-nspawn / `importctl` management page.
   and environment are preserved; an optional start command overrides the image
   default. OCI mount stacks share immutable layers with separate writable state.
   Terminals open in a floating window that can be moved, resized, and maximized.
+  Open terminals for different containers at the same time; reopening a container
+  restores its existing terminal. Closing or minimizing the manager leaves the
+  terminal running; the terminal has its own minimize and restore task.
+  Interpreter and connection controls are in the title bar, with a compact menu
+  in narrow windows. Terminals and logs share the terminal extension's classic
+  black background, white text, and monospace styling.
 - Toolbox window for managing existing containers: start, stop, terminal, logs,
   edit, and remove. Create containers and manage images from the settings page.
 - Set CPU quota and memory limits when creating or editing a container. Empty

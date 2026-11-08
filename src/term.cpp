@@ -12,6 +12,7 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -29,6 +30,7 @@ constexpr const char *kMachineCtl = "/usr/bin/machinectl";
 constexpr const char *kWsMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 constexpr std::size_t kMaxHttp = 8192;
 constexpr std::size_t kMaxFrame = 32 * 1024;
+constexpr std::size_t kMaxSessions = 16;
 volatile sig_atomic_t g_running = 1;
 
 void OnStop(int) { g_running = 0; }
@@ -230,7 +232,7 @@ int ParsePositive(const std::string &text, int fallback, int max_value) {
 bool WriteAll(int fd, const void *data, std::size_t length) {
   const auto *bytes = static_cast<const std::uint8_t *>(data);
   std::size_t written = 0;
-  while (written < length) {
+  while (g_running && written < length) {
     const ssize_t n = write(fd, bytes + written, length - written);
     if (n < 0) {
       if (errno == EINTR)
@@ -241,7 +243,7 @@ bool WriteAll(int fd, const void *data, std::size_t length) {
       return false;
     written += static_cast<std::size_t>(n);
   }
-  return true;
+  return written == length;
 }
 
 bool SendHttp(int fd, int status, const char *reason, const char *body) {
@@ -280,7 +282,7 @@ bool SendWsFrame(int fd, std::uint8_t opcode, const void *data,
 bool ReadExact(int fd, void *data, std::size_t length) {
   auto *bytes = static_cast<std::uint8_t *>(data);
   std::size_t got = 0;
-  while (got < length) {
+  while (g_running && got < length) {
     const ssize_t n = read(fd, bytes + got, length - got);
     if (n < 0) {
       if (errno == EINTR)
@@ -291,7 +293,7 @@ bool ReadExact(int fd, void *data, std::size_t length) {
       return false;
     got += static_cast<std::size_t>(n);
   }
-  return true;
+  return got == length;
 }
 
 bool ReadWsFrame(int fd, std::uint8_t &opcode, std::string &payload) {
@@ -335,7 +337,7 @@ void ApplyWinsize(int fd, int cols, int rows) {
 }
 
 int OpenPty(int cols, int rows) {
-  const int master = posix_openpt(O_RDWR | O_NOCTTY);
+  const int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
   if (master < 0)
     return -1;
   if (grantpt(master) != 0 || unlockpt(master) != 0) {
@@ -431,9 +433,25 @@ void StopShell(pid_t child) {
   waitpid(child, &status, 0);
 }
 
-void ReapChildren() {
-  while (waitpid(-1, nullptr, WNOHANG) > 0) {
+void ReapWorkers(std::vector<pid_t> &workers) {
+  workers.erase(std::remove_if(workers.begin(), workers.end(), [](pid_t worker) {
+    const pid_t result = waitpid(worker, nullptr, WNOHANG);
+    return result == worker || (result < 0 && errno == ECHILD);
+  }), workers.end());
+}
+
+void StopWorkers(std::vector<pid_t> &workers) {
+  for (const pid_t worker : workers) kill(worker, SIGTERM);
+  // Allow each worker to close its PTY and reap its interpreter first.
+  for (int attempt = 0; attempt < 80 && !workers.empty(); ++attempt) {
+    ReapWorkers(workers);
+    if (!workers.empty()) usleep(25000);
   }
+  for (const pid_t worker : workers) {
+    kill(worker, SIGKILL);
+    while (waitpid(worker, nullptr, 0) < 0 && errno == EINTR) {}
+  }
+  workers.clear();
 }
 
 bool ServeSession(int client, const std::string &name, const std::string &shell, int cols, int rows) {
@@ -508,7 +526,7 @@ bool Handshake(int client, std::string &name, std::string &shell, int &cols, int
   std::string request;
   request.reserve(1024);
   char buffer[512];
-  while (request.size() < kMaxHttp && request.find("\r\n\r\n") == std::string::npos) {
+  while (g_running && request.size() < kMaxHttp && request.find("\r\n\r\n") == std::string::npos) {
     const ssize_t n = read(client, buffer, sizeof(buffer));
     if (n < 0) {
       if (errno == EINTR)
@@ -519,6 +537,7 @@ bool Handshake(int client, std::string &name, std::string &shell, int &cols, int
       return false;
     request.append(buffer, static_cast<std::size_t>(n));
   }
+  if (!g_running) return false;
   if (request.find("\r\n\r\n") == std::string::npos)
     return SendHttp(client, 400, "Bad Request", "truncated request\n"), false;
   if (request.compare(0, 4, "GET ") != 0)
@@ -559,7 +578,7 @@ bool Handshake(int client, std::string &name, std::string &shell, int &cols, int
 
 int ListenSocket(const std::string &path) {
   unlink(path.c_str());
-  const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0)
     return -1;
   sockaddr_un address {};
@@ -570,7 +589,7 @@ int ListenSocket(const std::string &path) {
   }
   std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
   if (bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
-      listen(fd, 2) != 0) {
+      listen(fd, static_cast<int>(kMaxSessions)) != 0) {
     close(fd);
     return -1;
   }
@@ -599,7 +618,9 @@ int RunTerm() {
                  path.c_str(), std::strerror(errno));
     return 1;
   }
+  std::vector<pid_t> workers;
   while (g_running) {
+    ReapWorkers(workers);
     struct pollfd pfd = {listener, POLLIN, 0};
     const int ready = poll(&pfd, 1, 1000);
     if (ready < 0) {
@@ -609,18 +630,36 @@ int RunTerm() {
     }
     if (ready == 0)
       continue;
-    const int client = accept(listener, nullptr, nullptr);
+    const int client = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (client < 0)
       continue;
-    std::string name, shell;
-    int cols = 80;
-    int rows = 24;
-    if (Handshake(client, name, shell, cols, rows))
-      ServeSession(client, name, shell, cols, rows);
+    ReapWorkers(workers);
+    // Bound stalled handshakes and partial frames as well as active terminals.
+    const timeval timeout = {10, 0};
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    if (workers.size() >= kMaxSessions) {
+      SendHttp(client, 503, "Service Unavailable", "terminal session limit reached\n");
+      close(client);
+      continue;
+    }
+    const pid_t worker = fork();
+    if (worker == 0) {
+      close(listener);
+      std::string name, shell;
+      int cols = 80;
+      int rows = 24;
+      if (Handshake(client, name, shell, cols, rows) && g_running)
+        ServeSession(client, name, shell, cols, rows);
+      close(client);
+      _exit(0);
+    }
+    if (worker > 0) workers.push_back(worker);
+    else SendHttp(client, 503, "Service Unavailable", "cannot start terminal session\n");
     close(client);
-    ReapChildren();
   }
   close(listener);
   unlink(path.c_str());
+  StopWorkers(workers);
   return 0;
 }

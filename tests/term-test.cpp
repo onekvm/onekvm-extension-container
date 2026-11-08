@@ -1,6 +1,8 @@
 #include "../src/term.cpp"
 
 #include <cassert>
+#include <fstream>
+#include <sys/prctl.h>
 
 struct HandshakeResult {
   bool accepted = false;
@@ -27,6 +29,95 @@ HandshakeResult Request(const std::string &query) {
   close(sockets[0]);
   close(sockets[1]);
   return result;
+}
+
+void ConcurrentSessions() {
+  char directory[] = "/tmp/onekvm-term-test-XXXXXX";
+  assert(mkdtemp(directory));
+  const std::string path = std::string(directory) + "/term.sock";
+  const pid_t server = fork();
+  assert(server >= 0);
+  if (server == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    setenv("ONEKVM_EXTENSION_SOCKET", directory, 1);
+    _exit(RunTerm());
+  }
+  auto connect = [&]() {
+    const int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(client >= 0);
+    sockaddr_un address {};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    bool connected = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      if (::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0) {
+        connected = true;
+        break;
+      }
+      usleep(10000);
+    }
+    assert(connected);
+    return client;
+  };
+  auto response = [](int client) {
+    pollfd ready = {client, POLLIN, 0};
+    assert(poll(&ready, 1, 1500) > 0);
+    char buffer[1024];
+    const auto size = read(client, buffer, sizeof(buffer));
+    assert(size > 0);
+    return std::string(buffer, static_cast<std::size_t>(size));
+  };
+  std::vector<int> held = {connect()};
+  assert(WriteAll(held[0], "GET /", 5));
+  // A stalled handshake must not block the next container's WebSocket.
+  const int websocket = connect();
+  const std::string request = "GET /term?name=demo HTTP/1.1\r\nUpgrade: websocket\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+  assert(WriteAll(websocket, request.data(), request.size()));
+  assert(response(websocket).find("101 Switching Protocols") != std::string::npos);
+  close(websocket);
+  usleep(100000);
+
+  while (held.size() < kMaxSessions) held.push_back(connect());
+  const int excess = connect();
+  assert(response(excess).find("503 Service Unavailable") != std::string::npos);
+  close(excess);
+  close(held.back());
+  held.pop_back();
+  bool recovered = false;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    const int client = connect();
+    const std::string invalid = "POST / HTTP/1.1\r\n\r\n";
+    assert(WriteAll(client, invalid.data(), invalid.size()));
+    recovered = response(client).find("405 Method Not Allowed") != std::string::npos;
+    close(client);
+    if (recovered) break;
+    usleep(10000);
+  }
+  assert(recovered);
+  // Shutdown interrupts blocked readers and reaps every worker.
+  std::vector<pid_t> workers;
+  std::ifstream children("/proc/" + std::to_string(server) + "/task/" + std::to_string(server) + "/children");
+  for (pid_t worker; children >> worker;) workers.push_back(worker);
+  assert(!workers.empty());
+  assert(kill(server, SIGTERM) == 0);
+  int status = 0;
+  pid_t stopped = 0;
+  for (int attempt = 0; attempt < 120 && stopped == 0; ++attempt) {
+    stopped = waitpid(server, &status, WNOHANG);
+    if (stopped == 0) usleep(25000);
+  }
+  assert(stopped == server && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  for (const pid_t worker : workers) assert(kill(worker, 0) < 0 && errno == ESRCH);
+  for (const int client : held) {
+    pollfd ready = {client, POLLIN, 0};
+    assert(poll(&ready, 1, 100) > 0);
+    char byte;
+    assert(read(client, &byte, 1) <= 0);
+    close(client);
+  }
+  assert(access(path.c_str(), F_OK) < 0);
+  assert(rmdir(directory) == 0);
 }
 
 int main() {
@@ -72,4 +163,5 @@ int main() {
   StopShell(child);
   int status;
   assert(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD);
+  ConcurrentSessions();
 }

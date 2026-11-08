@@ -3,9 +3,38 @@
   const inToolbox = new URL(document.currentScript.src).pathname.endsWith('/manager.js')
   const { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } = runtime.vue
   const {
-    NAlert, NButton, NCheckbox, NDropdown, NEmpty, NInput, NInputNumber, NModal, NProgress, NSelect, NSpace, NSpin,
+    NAlert, NButton, NCheckbox, NDropdown, NEmpty, NInput, NInputNumber, NModal, NPopover, NProgress, NSelect, NSpace, NSpin, NTooltip,
     NTabPane, NTabs, NTag, NText, useDialog, useMessage,
   } = runtime.naive
+  const terminalTheme = {
+    background: '#000000',
+    foreground: '#FFFFFF',
+    cursor: '#FFFFFF',
+    cursorAccent: '#000000',
+    selectionBackground: '#FFFFFF40',
+    selectionInactiveBackground: '#FFFFFF24',
+    black: '#0C0C0C',
+    red: '#C50F1F',
+    green: '#13A10E',
+    yellow: '#C19C00',
+    blue: '#0037DA',
+    magenta: '#881798',
+    cyan: '#3A96DD',
+    white: '#CCCCCC',
+    brightBlack: '#767676',
+    brightRed: '#E74856',
+    brightGreen: '#16C60C',
+    brightYellow: '#F9F1A5',
+    brightBlue: '#3B78FF',
+    brightMagenta: '#B4009E',
+    brightCyan: '#61D6D6',
+    brightWhite: '#F2F2F2',
+  }
+  const terminalSurfaceStyle = {
+    '--cm-terminal-background': terminalTheme.background,
+    '--cm-terminal-foreground': terminalTheme.foreground,
+    '--cm-terminal-selection': terminalTheme.selectionBackground,
+  }
   const namePattern = /^[a-z0-9][a-z0-9_-]{0,63}$/
   const pathPattern = /^\/(?!.*\.\.)[^\s\\"]{1,255}$/
   const labels = runtime.i18n.createMessages({
@@ -383,7 +412,7 @@
         timer = window.setInterval(() => { if (automatic.value) void refresh() }, 3000)
       })
       onBeforeUnmount(() => { active = false; window.clearInterval(timer) })
-      return () => h('div', { class: 'cm-logs' }, [
+      return () => h('div', { class: 'cm-logs', style: terminalSurfaceStyle }, [
         h('div', { class: 'cm-log-toolbar' }, [
           h('small', labels.recentLogs),
           h(NSpace, { align: 'center' }, { default: () => [
@@ -401,9 +430,14 @@
 
   const ContainerTerminal = defineComponent({
     name: 'ContainerTerminal',
-    props: { name: { type: String, required: true }, initialShell: { type: String, default: '/bin/sh' } },
-    emits: ['shell-choice', 'close'],
-    setup(props, { emit }) {
+    props: { host: { type: Object, required: true }, open: { type: Boolean, default: true }, name: { type: String, default: '' }, initialShell: { type: String, default: '/bin/sh' } },
+    emits: ['shell-choice', 'close', 'closed'],
+    setup(props, { emit, expose }) {
+      const termWindow = ref(null)
+      const controlsOpen = ref(false)
+      const controlsTrigger = ref(null)
+      const menuWidth = ref(280)
+      const menuPlacement = ref('bottom-end')
       const termHost = ref(null)
       const connecting = ref(false)
       const termConnected = ref(false)
@@ -450,7 +484,7 @@
       async function mountTerminal() {
         const name = props.name
         const shell = termShell.value
-        if (!name || connecting.value || !termShellValid.value) return
+        if (!name || !props.open || connecting.value || !termShellValid.value) return
         disposeTerminal()
         const generation = terminalGeneration
         connecting.value = true
@@ -458,15 +492,17 @@
         try {
           const { Terminal, FitAddon } = await runtime.xterm.load()
           await nextTick()
-          if (generation !== terminalGeneration || props.name !== name) return
+          if (generation !== terminalGeneration || !props.open || props.name !== name) return
           if (!termHost.value) throw new Error(labels.needXterm)
           terminal = new Terminal({
             cursorBlink: true,
+            cursorStyle: 'block',
             fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-            fontSize: 12,
-            lineHeight: 1.4,
-            scrollback: 1000,
-            theme: { background: '#11161a', foreground: '#c5ced5', cursor: '#42d2a4', selectionBackground: '#345d55' },
+            fontSize: 13,
+            lineHeight: 1.3,
+            scrollback: 2000,
+            allowTransparency: false,
+            theme: terminalTheme,
           })
           fitAddon = new FitAddon()
           terminal.loadAddon(fitAddon)
@@ -522,33 +558,116 @@
         }
       }
 
-      onMounted(() => { void mountTerminal() })
-      onBeforeUnmount(disposeTerminal)
-      return () => h('div', { class: 'cm-term' }, [
-        h('div', { class: 'cm-term-controls' }, [
-          h('label', { class: 'cm-term-shell' }, [
-            h('span', labels.interpreter),
-            h(NSelect, {
-              value: termShell.value,
-              options: interpreterOptions,
-              filterable: true,
-              tag: true,
-              disabled: connecting.value,
-              status: termShellValid.value ? undefined : 'error',
-              'aria-label': labels.interpreter,
-              'onUpdate:value': value => { termShell.value = String(value || '') },
+      watch(() => [props.name, props.open], ([name, open]) => {
+        disposeTerminal()
+        controlsOpen.value = false
+        termShell.value = props.initialShell
+        termError.value = ''
+        if (name && open) void mountTerminal()
+      }, { immediate: true, flush: 'post' })
+      function closeControls() { controlsOpen.value = false }
+      onMounted(() => window.addEventListener('resize', closeControls))
+      onBeforeUnmount(() => { disposeTerminal(); window.removeEventListener('resize', closeControls) })
+      expose({ focus: () => termWindow.value?.focus() })
+
+      function interpreterSelect() {
+        return h(NSelect, {
+          value: termShell.value,
+          options: interpreterOptions,
+          size: 'small',
+          filterable: true,
+          tag: true,
+          disabled: connecting.value,
+          status: termShellValid.value ? undefined : 'error',
+          'aria-label': labels.interpreter,
+          title: labels.interpreterHint,
+          to: props.host.overlayTarget?.value || 'body',
+          'onUpdate:value': value => { termShell.value = String(value || '') },
+        })
+      }
+      function connectionStatus() {
+        return h(NTag, { size: 'small', type: termConnected.value ? 'success' : 'default', role: 'status' }, {
+          default: () => connecting.value ? labels.termConnecting : termConnected.value ? labels.termConnected : labels.termDisconnected,
+        })
+      }
+      function connectionAction(compact = false) {
+        const label = termConnected.value ? labels.termReconnect : labels.termConnect
+        const button = () => h(NButton, {
+          size: 'small',
+          quaternary: !compact,
+          type: compact ? 'primary' : 'default',
+          loading: connecting.value,
+          disabled: !termShellValid.value,
+          'aria-label': label,
+          onClick: () => { controlsOpen.value = false; void mountTerminal() },
+        }, { icon: () => h(runtime.icons.RefreshCw, { size: 14 }), default: compact ? () => label : undefined })
+        return compact ? button() : h(NTooltip, { to: props.host.overlayTarget?.value || 'body', zIndex: 4000 }, { trigger: button, default: () => label })
+      }
+      function disconnectAction(compact = false) {
+        const button = () => h(NButton, {
+          size: 'small', quaternary: !compact, 'aria-label': labels.disconnect,
+          onClick: () => emit('close'),
+        }, { icon: () => h(runtime.icons.Unplug, { size: 14 }), default: compact ? () => labels.disconnect : undefined })
+        return compact ? button() : h(NTooltip, { to: props.host.overlayTarget?.value || 'body', zIndex: 4000 }, { trigger: button, default: () => labels.disconnect })
+      }
+      return () => h(runtime.toolbox.Window, {
+        ref: termWindow,
+        host: props.host,
+        open: props.open && !!props.name,
+        independent: true,
+        title: `${labels.termTitle}${props.name ? ` · ${props.name}` : ''}`,
+        width: 860,
+        height: 540,
+        modal: false,
+        contentLayout: 'edge-to-edge',
+        onClose: () => emit('close'),
+        onClosed: () => emit('closed'),
+      }, {
+        'header-extra': () => h('div', { class: 'cm-term-header' }, [
+          h('div', { class: 'cm-term-inline-controls' }, [
+            h('div', { class: 'cm-term-shell' }, [interpreterSelect()]),
+            connectionStatus(), connectionAction(), disconnectAction(),
+          ]),
+          h('div', { class: 'cm-term-compact-controls' }, [
+            h(NPopover, {
+              show: controlsOpen.value,
+              trigger: 'click', placement: menuPlacement.value, width: menuWidth.value, showArrow: false,
+              style: { boxSizing: 'border-box', maxWidth: 'calc(100vw - 16px)' },
+              to: props.host.overlayTarget?.value || 'body',
+              'onUpdate:show': value => {
+                if (value) {
+                  const rect = controlsTrigger.value?.$el?.getBoundingClientRect()
+                  const desired = Math.min(280, window.innerWidth - 16)
+                  if (rect && rect.right < desired + 8 && rect.left + desired > window.innerWidth - 8) {
+                    menuPlacement.value = 'bottom'
+                    menuWidth.value = Math.min(desired, 2 * Math.min(rect.left + rect.width / 2 - 8, window.innerWidth - rect.left - rect.width / 2 - 8))
+                  } else {
+                    menuPlacement.value = rect && rect.right < desired + 8 ? 'bottom-start' : 'bottom-end'
+                    menuWidth.value = desired
+                  }
+                }
+                controlsOpen.value = value
+              },
+            }, {
+              trigger: () => h(NButton, {
+                ref: controlsTrigger, size: 'small', quaternary: true, 'aria-label': `${labels.actions} · ${labels.termTitle}`,
+                'aria-expanded': controlsOpen.value,
+              }, { icon: () => h(runtime.icons.Ellipsis, { size: 16 }) }),
+              default: () => h('div', { class: 'cm-term-menu' }, [
+                h('label', { class: 'cm-term-menu-shell' }, [h('span', labels.interpreter), interpreterSelect()]),
+                h('small', labels.interpreterHint),
+                h('div', { class: 'cm-term-menu-actions' }, [connectionStatus(), connectionAction(true), disconnectAction(true)]),
+              ]),
             }),
           ]),
-          h(NSpace, { class: 'cm-term-actions', align: 'center', size: 'small' }, { default: () => [
-            h(NTag, { size: 'small', type: termConnected.value ? 'success' : 'default' }, { default: () => connecting.value ? labels.termConnecting : termConnected.value ? labels.termConnected : labels.termDisconnected }),
-            h(NButton, { type: 'primary', loading: connecting.value, disabled: !termShellValid.value, onClick: () => mountTerminal() }, { default: () => termConnected.value ? labels.termReconnect : labels.termConnect }),
-          ] }),
         ]),
-        h('small', { class: 'cm-term-hint' }, termConnected.value && termShell.value !== termActiveShell.value ? labels.interpreterChanged : labels.interpreterHint),
-        termError.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => termError.value }) : null,
-        h('div', { class: 'cm-term-host', ref: termHost }),
-        h('footer', { class: 'cm-term-footer' }, [h(NButton, { onClick: () => emit('close') }, { default: () => labels.disconnect })]),
-      ])
+        default: () => h('div', { class: 'cm-term', style: terminalSurfaceStyle }, [
+          termConnected.value && termShell.value !== termActiveShell.value
+            ? h('small', { class: 'cm-term-hint' }, labels.interpreterChanged) : null,
+          termError.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => termError.value }) : null,
+          h('div', { class: 'cm-term-host', ref: termHost }),
+        ]),
+      })
     },
   })
 
@@ -569,8 +688,6 @@
       const editor = ref(emptyDraft())
       const imageEditorOpen = ref(false)
       const imageEditor = ref(emptyImageDraft())
-      const termName = ref('')
-      const termWindow = ref(null)
       const selectedShells = new Map()
       const logsName = ref('')
       const activeMenu = ref('')
@@ -624,7 +741,6 @@
       let machinesRequest = null
       let imagesRequest = null
 
-      function closeTerminal() { termName.value = '' }
       function pullActive(value) {
         return value && (value.state === 'running' || value.state === 'queued')
       }
@@ -869,7 +985,6 @@
         busy.value = `remove-${item.name}`
         error.value = ''
         try {
-          if (termName.value === item.name) closeTerminal()
           const result = await props.host.invoke('remove', { name: item.name, purge: false })
           if (result && result.error) error.value = result.error
           else message.success(labels.removed)
@@ -926,12 +1041,22 @@
           error.value = labels.needEnabled
           return
         }
-        if (!runtime.toolbox?.Window || !runtime.xterm || typeof runtime.xterm.load !== 'function') {
+        if (!runtime.toolbox?.openWindow || !runtime.xterm || typeof runtime.xterm.load !== 'function') {
           error.value = labels.needXterm
           return
         }
-        termName.value = name
-        void nextTick(() => termWindow.value?.focus())
+        try {
+          runtime.toolbox.openWindow(props.host, `terminal-${name}`, {
+            component: ContainerTerminal,
+            props: {
+              name, initialShell: selectedShells.get(name) || '/bin/sh',
+              onShellChoice: shell => { selectedShells.set(name, shell) },
+            },
+            styles: definition.styles,
+          })
+        } catch (reason) {
+          error.value = reason instanceof Error ? reason.message : labels.needXterm
+        }
       }
 
       onMounted(() => {
@@ -942,11 +1067,10 @@
         }, 3000)
       })
       watch(enabled, (value) => {
-        if (!value) { closeTerminal(); logsName.value = ''; activeMenu.value = '' }
+        if (!value) { logsName.value = ''; activeMenu.value = '' }
         else void refreshAll()
       })
       onBeforeUnmount(() => {
-        closeTerminal()
         stopPullPoll()
         if (listTimer !== null) window.clearInterval(listTimer)
       })
@@ -1118,25 +1242,6 @@
           default: () => logsName.value ? h(ContainerLogs, { key: logsName.value, host: props.host, name: logsName.value }) : null,
           footer: () => h(NButton, { onClick: () => { logsName.value = '' } }, { default: () => labels.close }),
         }),
-        runtime.toolbox?.Window ? h(runtime.toolbox.Window, {
-          ref: termWindow,
-          host: props.host,
-          open: !!termName.value,
-          title: `${labels.termTitle}${termName.value ? ` · ${termName.value}` : ''}`,
-          width: 860,
-          height: 540,
-          modal: false,
-          contentLayout: 'edge-to-edge',
-          onClose: closeTerminal,
-        }, {
-          default: () => termName.value ? h(ContainerTerminal, {
-            key: termName.value,
-            name: termName.value,
-            initialShell: selectedShells.get(termName.value) || '/bin/sh',
-            onShellChoice: shell => { selectedShells.set(termName.value, shell) },
-            onClose: closeTerminal,
-          }) : null,
-        }) : null,
 
         h(NModal, {
           show: editorOpen.value && (!inToolbox || editorMode.value === 'edit'),
@@ -1299,16 +1404,22 @@
       .cm-meta { margin-top: 4px; font-size: 12px; color: var(--n-text-color-3, #888); }
       .cm-pull { display: grid; gap: 4px; }
       .cm-pull small { color: var(--n-text-color-3, #888); overflow-wrap: anywhere; }
-      .cm-term-host { flex: 1; min-height: 80px; padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
+      .cm-term { display: flex; flex-direction: column; box-sizing: border-box; width: 100%; height: 100%; min-height: 0; padding: 10px 8px 8px; gap: 8px; color: var(--cm-terminal-foreground); background: var(--cm-terminal-background); }
+      .cm-term-host { flex: 1; min-height: 0; overflow: hidden; }
       .cm-term-host .xterm { height: 100%; }
-      .cm-term { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; min-height: 0; padding: 12px; gap: 10px; }
-      .cm-term-footer { display: flex; justify-content: flex-end; }
+      .cm-term-hint { color: var(--cm-terminal-foreground); opacity: .76; }
+      .cm-term-header, .cm-term-inline-controls { display: flex; align-items: center; gap: 6px; }
+      .cm-term-shell { width: 140px; }
+      .cm-term-compact-controls { display: none; }
+      .cm-term-menu { display: grid; gap: 10px; width: 100%; }
+      .cm-term-menu-shell { display: grid; gap: 6px; }
+      .cm-term-menu-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+      .tool-window:has(.cm-term) { container-type: inline-size; }
+      @container (max-width: 640px) {
+        .cm-term-inline-controls { display: none; }
+        .cm-term-compact-controls { display: flex; }
+      }
       .cm-tool .cm-header { justify-content: flex-end; }
-      .cm-term-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
-      .cm-term-shell { display: grid; gap: 6px; width: min(100%, 240px); }
-      .cm-term-shell > span { font-size: 13px; font-weight: 600; }
-      .cm-term-actions { align-self: flex-end; margin-left: auto; }
-      .cm-term-hint { color: var(--n-text-color-3, #888); }
       .cm-editor { display: grid; gap: 12px; }
       .cm-field { display: grid; gap: 6px; }
       .cm-field > span { font-size: 13px; font-weight: 600; }
@@ -1320,7 +1431,8 @@
       .cm-resource-hint { color: var(--n-text-color-3, #888); }
       .cm-logs { display: grid; gap: 12px; }
       .cm-log-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
-      .cm-log-body { box-sizing: border-box; height: min(60vh, 480px); min-height: 120px; margin: 0; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--n-color, #11161a); border: 1px solid var(--n-border-color, #444); border-radius: 6px; font-size: 12px; line-height: 1.6; }
+      .cm-log-body { box-sizing: border-box; height: min(60vh, 480px); min-height: 120px; margin: 0; padding: 10px 8px 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--cm-terminal-foreground); background: var(--cm-terminal-background); border-radius: 8px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cm-terminal-foreground) 18%, transparent); font: 13px/1.3 ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+      .cm-log-body::selection, .cm-log-body *::selection { background: var(--cm-terminal-selection); }
     `],
   }
   if (inToolbox) runtime.toolbox.register('container', 'manager', definition)
