@@ -36,6 +36,10 @@ helpers and exposes a systemd-nspawn / `importctl` management page.
   controller `ensure`s a WebSocket PTY on `term.sock`, proxied at
   `/api/plugins/container/term`. The PTY enters the running container's
   namespaces and root directory, with `machinectl shell` as a fallback.
+  Select an interpreter such as `/bin/sh` or `/bin/bash`, or enter the absolute
+  path of another interpreter installed in the container. Reconnect to apply
+  the selection; this closes the current terminal connection. Missing
+  interpreters are not replaced, and disconnecting does not stop the container.
 
 The extension requires the host's `container-admin` permission: its sandbox runs
 as root with writable container image and nspawn settings directories. Port

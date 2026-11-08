@@ -28,6 +28,9 @@ systemd-nspawn / `importctl` 管理页。
   （`OneKVMPluginUI.v1.xterm.load()`），经 session WebSocket
   `/api/plugins/container/term` 进入运行中容器的命名空间和根目录，
   不能获取进程时回退到 `machinectl shell`。
+  可选择 `/bin/sh`、`/bin/bash` 等解释器，也可输入容器内已安装的解释器绝对
+  路径；更换后点击重新连接会断开当前终端连接。未安装的解释器不会替换为其他
+  解释器，断开连接不停止容器。
 
 扩展需要宿主的 `container-admin` 权限：以 root 运行于沙箱，只额外开放容器
 镜像和 nspawn 配置目录写入。端口转发也适用于没有 DHCP 客户端的 OCI 应用。

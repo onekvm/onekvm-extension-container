@@ -10,6 +10,9 @@ c++ -std=c++20 -Wall -Wextra -Wpedantic -o "$build/onekvm-container" \
 c++ -std=c++20 -Wall -Wextra -Wpedantic -o "$build/runtime-test" \
   "$root/tests/runtime-test.cpp" "$root/src/term.cpp"
 "$build/runtime-test"
+c++ -std=c++20 -Wall -Wextra -Wpedantic -o "$build/term-test" \
+  "$root/tests/term-test.cpp"
+"$build/term-test"
 
 printf '%s' '{"event":"enable","extension_id":"container","enabled":true}' |
   "$build/onekvm-container" --controller | grep -q '"type":"ensure"'

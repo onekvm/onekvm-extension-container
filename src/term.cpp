@@ -173,6 +173,46 @@ std::string QueryValue(std::string_view target, std::string_view key) {
   return {};
 }
 
+bool DecodeQueryValue(std::string_view encoded, std::string &value) {
+  value.clear();
+  auto hex = [](char character) {
+    if (character >= '0' && character <= '9') return character - '0';
+    if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+    if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+    return -1;
+  };
+  for (std::size_t index = 0; index < encoded.size(); ++index) {
+    if (encoded[index] == '%') {
+      if (index + 2 >= encoded.size()) return false;
+      const int high = hex(encoded[index + 1]), low = hex(encoded[index + 2]);
+      if (high < 0 || low < 0) return false;
+      value.push_back(static_cast<char>(high * 16 + low));
+      index += 2;
+    } else {
+      value.push_back(encoded[index] == '+' ? ' ' : encoded[index]);
+    }
+  }
+  return true;
+}
+
+bool ValidShellPath(std::string_view path) {
+  if (path.size() < 2 || path.size() > 256 || path.front() != '/' || path.back() == '/') return false;
+  for (const unsigned char character : path) {
+    if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+          (character >= '0' && character <= '9') || character == '/' || character == '_' ||
+          character == '-' || character == '.' || character == '+')) return false;
+  }
+  std::size_t begin = 1;
+  while (begin < path.size()) {
+    const auto end = path.find('/', begin);
+    const auto part = path.substr(begin, end == std::string_view::npos ? end : end - begin);
+    if (part.empty() || part == "." || part == "..") return false;
+    if (end == std::string_view::npos) break;
+    begin = end + 1;
+  }
+  return true;
+}
+
 int ParsePositive(const std::string &text, int fallback, int max_value) {
   if (text.empty())
     return fallback;
@@ -342,16 +382,16 @@ std::string MachineLeader(const std::string &name) {
   return pid;
 }
 
-bool SpawnShell(int master, const std::string &name) {
+pid_t SpawnShell(int master, const std::string &name, const std::string &shell) {
   const char *slave_path = ptsname(master);
   if (slave_path == nullptr)
-    return false;
+    return -1;
   const std::string leader = MachineLeader(name);
   const pid_t child = fork();
   if (child < 0)
-    return false;
+    return -1;
   if (child > 0)
-    return true;
+    return child;
   if (setsid() < 0)
     _exit(127);
   const int slave = open(slave_path, O_RDWR);
@@ -369,10 +409,26 @@ bool SpawnShell(int master, const std::string &name) {
   setenv("HOME", "/root", 1);
   if (!leader.empty())
     execl("/usr/bin/nsenter", "nsenter", "-t", leader.c_str(), "-m", "-u", "-i",
-          "-n", "-p", "--root", "--wd=/", "--", "/bin/sh", static_cast<char *>(nullptr));
-  execl(kMachineCtl, "machinectl", "shell", "--quiet", name.c_str(),
+          "-n", "-p", "--root", "--wdns=/", "--", shell.c_str(), static_cast<char *>(nullptr));
+  execl(kMachineCtl, "machinectl", "shell", "--quiet", name.c_str(), shell.c_str(),
         static_cast<char *>(nullptr));
+  dprintf(STDERR_FILENO, "cannot start interpreter %s: %s\r\n", shell.c_str(), std::strerror(errno));
   _exit(127);
+}
+
+void StopShell(pid_t child) {
+  if (child <= 0) return;
+  int status = 0;
+  const pid_t result = waitpid(child, &status, WNOHANG);
+  if (result == child || (result < 0 && errno == ECHILD)) return;
+  kill(-child, SIGHUP);
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    const pid_t stopped = waitpid(child, &status, WNOHANG);
+    if (stopped == child || (stopped < 0 && errno == ECHILD)) return;
+    usleep(25000);
+  }
+  kill(-child, SIGKILL);
+  waitpid(child, &status, 0);
 }
 
 void ReapChildren() {
@@ -380,15 +436,17 @@ void ReapChildren() {
   }
 }
 
-bool ServeSession(int client, const std::string &name, int cols, int rows) {
+bool ServeSession(int client, const std::string &name, const std::string &shell, int cols, int rows) {
   const int master = OpenPty(cols, rows);
   if (master < 0) {
     SendWsFrame(client, 1, "pty unavailable\r\n", 16);
     return false;
   }
-  if (!SpawnShell(master, name)) {
+  const pid_t child = SpawnShell(master, name, shell);
+  if (child < 0) {
     close(master);
-    SendWsFrame(client, 1, "failed to spawn machinectl shell\r\n", 34);
+    constexpr std::string_view message = "failed to start terminal\r\n";
+    SendWsFrame(client, 1, message.data(), message.size());
     return false;
   }
   ApplyWinsize(master, cols, rows);
@@ -400,7 +458,6 @@ bool ServeSession(int client, const std::string &name, int cols, int rows) {
         continue;
       break;
     }
-    ReapChildren();
     if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
       break;
     if (fds[1].revents & (POLLERR | POLLNVAL))
@@ -442,11 +499,12 @@ bool ServeSession(int client, const std::string &name, int cols, int rows) {
       break;
   }
   close(master);
+  StopShell(child);
   SendWsFrame(client, 8, "", 0);
   return true;
 }
 
-bool Handshake(int client, std::string &name, int &cols, int &rows) {
+bool Handshake(int client, std::string &name, std::string &shell, int &cols, int &rows) {
   std::string request;
   request.reserve(1024);
   char buffer[512];
@@ -474,6 +532,10 @@ bool Handshake(int client, std::string &name, int &cols, int &rows) {
   rows = ParsePositive(QueryValue(target, "rows"), 24, 120);
   if (!ValidMachineName(name))
     return SendHttp(client, 400, "Bad Request", "invalid machine name\n"), false;
+  const std::string encoded_shell = QueryValue(target, "shell");
+  shell = "/bin/sh";
+  if ((!encoded_shell.empty() && !DecodeQueryValue(encoded_shell, shell)) || !ValidShellPath(shell))
+    return SendHttp(client, 400, "Bad Request", "invalid interpreter path\n"), false;
   const std::string upgrade = HeaderValue(request, "Upgrade");
   const std::string key = HeaderValue(request, "Sec-WebSocket-Key");
   if (upgrade.empty() || key.empty())
@@ -550,11 +612,11 @@ int RunTerm() {
     const int client = accept(listener, nullptr, nullptr);
     if (client < 0)
       continue;
-    std::string name;
+    std::string name, shell;
     int cols = 80;
     int rows = 24;
-    if (Handshake(client, name, cols, rows))
-      ServeSession(client, name, cols, rows);
+    if (Handshake(client, name, shell, cols, rows))
+      ServeSession(client, name, shell, cols, rows);
     close(client);
     ReapChildren();
   }

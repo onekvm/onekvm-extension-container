@@ -66,6 +66,15 @@
       needXterm: '無法開啟終端機，請更新 OneKVM 網頁介面。',
       needEnabled: '請先啟用擴充。',
       termTitle: '容器終端',
+      interpreter: '解譯器',
+      interpreterHint: '可選擇或輸入容器內已安裝的解譯器絕對路徑。',
+      interpreterChanged: '重新連線後使用所選解譯器，目前的終端連線將中斷。',
+      termConnect: '連線',
+      termReconnect: '重新連線',
+      termConnected: '已連線',
+      termDisconnected: '已中斷',
+      termConnecting: '正在連線',
+      termFailed: '無法連線終端，請確認容器執行中且解譯器可用。',
       imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: '建立容器',
       usedBy: '已被容器使用',
@@ -138,6 +147,15 @@
       needXterm: '无法打开终端，请更新 OneKVM 网页界面。',
       needEnabled: '请先启用扩展。',
       termTitle: '容器终端',
+      interpreter: '解释器',
+      interpreterHint: '可选择或输入容器内已安装的解释器绝对路径。',
+      interpreterChanged: '重新连接后使用所选解释器，当前终端连接会断开。',
+      termConnect: '连接',
+      termReconnect: '重新连接',
+      termConnected: '已连接',
+      termDisconnected: '已断开',
+      termConnecting: '正在连接',
+      termFailed: '无法连接终端，请确认容器运行且解释器可用。',
       imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: '创建容器',
       usedBy: '已被容器使用',
@@ -210,6 +228,15 @@
       needXterm: 'Unable to open the terminal. Update the OneKVM web interface.',
       needEnabled: 'Enable the extension first.',
       termTitle: 'Container terminal',
+      interpreter: 'Interpreter',
+      interpreterHint: 'Select or enter the absolute path of an interpreter installed in the container.',
+      interpreterChanged: 'Reconnect to use the selected interpreter. The current terminal connection will close.',
+      termConnect: 'Connect',
+      termReconnect: 'Reconnect',
+      termConnected: 'Connected',
+      termDisconnected: 'Disconnected',
+      termConnecting: 'Connecting',
+      termFailed: 'Could not connect. Check that the container is running and the interpreter is available.',
       imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: 'Create container',
       usedBy: 'Used by a container',
@@ -307,12 +334,13 @@
     return namePattern.test(name) ? name : ''
   }
 
-  function termWebSocketURL(name, cols, rows) {
+  function termWebSocketURL(name, cols, rows, shell) {
     const url = new URL('/api/plugins/container/term', window.location.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
     url.searchParams.set('name', name)
     url.searchParams.set('cols', String(cols))
     url.searchParams.set('rows', String(rows))
+    url.searchParams.set('shell', shell)
     return url.toString()
   }
 
@@ -391,6 +419,16 @@
       const termHost = ref(null)
       const termName = ref('')
       const connecting = ref(false)
+      const termConnected = ref(false)
+      const termShell = ref('/bin/sh')
+      const termActiveShell = ref('')
+      const termError = ref('')
+      const termShellValid = computed(() => termShell.value.length <= 256
+        && /^\/(?:[a-zA-Z0-9_.+-]+\/)*[a-zA-Z0-9_.+-]+$/.test(termShell.value)
+        && termShell.value.split('/').every(part => part !== '.' && part !== '..'))
+      const interpreterOptions = ['/bin/sh', '/bin/bash', '/bin/ash', '/bin/dash', '/bin/zsh', '/usr/bin/fish']
+        .map(path => ({ label: path, value: path }))
+      const selectedShells = new Map()
       const logsName = ref('')
       const activeMenu = ref('')
       const message = useMessage()
@@ -448,24 +486,31 @@
       let listTimer = null
       let machinesRequest = null
       let imagesRequest = null
+      let terminalGeneration = 0
 
       function disposeTerminal() {
+        terminalGeneration += 1
+        const previousSocket = socket
+        socket = null
         dataDisposable?.dispose()
         resizeDisposable?.dispose()
         resizeObserver?.disconnect()
-        if (socket && socket.readyState < WebSocket.CLOSING) socket.close()
+        if (previousSocket && previousSocket.readyState < WebSocket.CLOSING) previousSocket.close()
         terminal?.dispose()
         dataDisposable = null
         resizeDisposable = null
         resizeObserver = null
-        socket = null
         terminal = null
         fitAddon = null
+        connecting.value = false
+        termConnected.value = false
+        termActiveShell.value = ''
       }
       function closeTerminal() {
         disposeTerminal()
         termName.value = ''
         termOpen.value = false
+        termError.value = ''
       }
       function sendResize() {
         if (!socket || socket.readyState !== WebSocket.OPEN || !terminal) return
@@ -772,16 +817,22 @@
         }
         disposeTerminal()
         termName.value = name
+        termShell.value = selectedShells.get(name) || '/bin/sh'
+        termError.value = ''
         termOpen.value = true
       }
       async function mountTerminal() {
         const name = termName.value
-        if (!name || !termOpen.value) return
+        const shell = termShell.value
+        if (!name || !termOpen.value || connecting.value || !termShellValid.value) return
+        disposeTerminal()
+        const generation = terminalGeneration
         connecting.value = true
-        error.value = ''
+        termError.value = ''
         try {
           const { Terminal, FitAddon } = await runtime.xterm.load()
           await nextTick()
+          if (generation !== terminalGeneration || !termOpen.value || termName.value !== name) return
           if (!termHost.value) throw new Error(labels.needXterm)
           terminal = new Terminal({
             cursorBlink: true,
@@ -795,27 +846,53 @@
           terminal.loadAddon(fitAddon)
           terminal.open(termHost.value)
           fitAddon.fit()
-          socket = new WebSocket(termWebSocketURL(name, terminal.cols || 80, terminal.rows || 24))
-          socket.binaryType = 'arraybuffer'
-          socket.addEventListener('open', () => sendResize())
-          socket.addEventListener('message', (event) => {
-            if (!terminal) return
-            if (typeof event.data === 'string') terminal.write(event.data)
-            else terminal.write(new Uint8Array(event.data))
+          const currentTerminal = terminal
+          const currentSocket = new WebSocket(termWebSocketURL(name, terminal.cols || 80, terminal.rows || 24, shell))
+          socket = currentSocket
+          currentSocket.binaryType = 'arraybuffer'
+          currentSocket.addEventListener('open', () => {
+            if (socket !== currentSocket) return
+            connecting.value = false
+            termConnected.value = true
+            termActiveShell.value = shell
+            selectedShells.set(name, shell)
+            sendResize()
+            currentTerminal.focus()
           })
-          socket.addEventListener('error', () => { error.value = 'terminal websocket failed' })
-          socket.addEventListener('close', () => { if (termName.value === name && termOpen.value) termName.value = name })
+          currentSocket.addEventListener('message', (event) => {
+            if (socket !== currentSocket || terminal !== currentTerminal) return
+            if (typeof event.data === 'string') currentTerminal.write(event.data)
+            else currentTerminal.write(new Uint8Array(event.data))
+          })
+          currentSocket.addEventListener('error', () => {
+            if (socket !== currentSocket) return
+            termError.value = labels.termFailed
+            connecting.value = false
+            termConnected.value = false
+          })
+          currentSocket.addEventListener('close', () => {
+            if (socket !== currentSocket) return
+            socket = null
+            connecting.value = false
+            termConnected.value = false
+          })
           dataDisposable = terminal.onData((data) => {
-            if (socket?.readyState === WebSocket.OPEN) socket.send(new TextEncoder().encode(data))
+            if (socket === currentSocket && currentSocket.readyState === WebSocket.OPEN)
+              currentSocket.send(new TextEncoder().encode(data))
           })
-          resizeDisposable = terminal.onResize(() => sendResize())
-          resizeObserver = new ResizeObserver(() => { fitAddon?.fit(); sendResize() })
+          resizeDisposable = terminal.onResize(() => { if (socket === currentSocket) sendResize() })
+          resizeObserver = new ResizeObserver(() => {
+            if (generation !== terminalGeneration) return
+            fitAddon?.fit()
+            sendResize()
+          })
           resizeObserver.observe(termHost.value)
         } catch (reason) {
+          if (generation !== terminalGeneration) return
           disposeTerminal()
-          error.value = reason instanceof Error ? reason.message : String(reason)
+          termError.value = reason instanceof Error ? reason.message : labels.termFailed
         } finally {
-          connecting.value = false
+          if (generation === terminalGeneration && !socket) connecting.value = false
         }
       }
 
@@ -1009,8 +1086,31 @@
           maskClosable: true,
           onAfterEnter: () => { void mountTerminal() },
         }, {
-          default: () => h('div', { class: 'cm-term-host', ref: termHost }),
-          footer: () => h(NButton, { onClick: closeTerminal }, { default: () => labels.disconnect }),
+          default: () => h('div', { class: 'cm-term' }, [
+            h('div', { class: 'cm-term-controls' }, [
+              h('label', { class: 'cm-term-shell' }, [
+                h('span', labels.interpreter),
+                h(NSelect, {
+                  value: termShell.value,
+                  options: interpreterOptions,
+                  filterable: true,
+                  tag: true,
+                  disabled: connecting.value,
+                  status: termShellValid.value ? undefined : 'error',
+                  'aria-label': labels.interpreter,
+                  'onUpdate:value': value => { termShell.value = String(value || '') },
+                }),
+              ]),
+              h(NSpace, { class: 'cm-term-actions', align: 'center', size: 'small' }, { default: () => [
+                h(NTag, { size: 'small', type: termConnected.value ? 'success' : 'default' }, { default: () => connecting.value ? labels.termConnecting : termConnected.value ? labels.termConnected : labels.termDisconnected }),
+                h(NButton, { type: 'primary', loading: connecting.value, disabled: !termShellValid.value, onClick: () => mountTerminal() }, { default: () => termConnected.value ? labels.termReconnect : labels.termConnect }),
+              ] }),
+            ]),
+            h('small', { class: 'cm-term-hint' }, termConnected.value && termShell.value !== termActiveShell.value ? labels.interpreterChanged : labels.interpreterHint),
+            termError.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => termError.value }) : null,
+            h('div', { class: 'cm-term-host', ref: termHost }),
+          ]),
+          footer: () => h(NSpace, { justify: 'end' }, { default: () => h(NButton, { onClick: closeTerminal }, { default: () => labels.disconnect }) }),
         }),
         h(NModal, {
           show: editorOpen.value,
@@ -1173,8 +1273,14 @@
       .cm-meta { margin-top: 4px; font-size: 12px; color: var(--n-text-color-3, #888); }
       .cm-pull { display: grid; gap: 4px; }
       .cm-pull small { color: var(--n-text-color-3, #888); overflow-wrap: anywhere; }
-      .cm-term-host { height: min(60vh, 420px); padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
+      .cm-term-host { height: min(50vh, 420px); padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
       .cm-term-host .xterm { height: 100%; }
+      .cm-term { display: grid; gap: 10px; }
+      .cm-term-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+      .cm-term-shell { display: grid; gap: 6px; width: min(100%, 240px); }
+      .cm-term-shell > span { font-size: 13px; font-weight: 600; }
+      .cm-term-actions { align-self: flex-end; margin-left: auto; }
+      .cm-term-hint { color: var(--n-text-color-3, #888); }
       .cm-editor { display: grid; gap: 12px; }
       .cm-field { display: grid; gap: 6px; }
       .cm-field > span { font-size: 13px; font-weight: 600; }
