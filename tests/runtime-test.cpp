@@ -26,6 +26,24 @@ int main() {
   assert(ParseSpec(R"({"name":"app","image":"alpine","command":"sleep infinity"})", spec, error));
   assert(spec.command == "sleep infinity");
   assert(SerializeSpec(spec).find("sleep infinity") != std::string::npos);
+  assert(spec.cpu_quota == 0 && spec.memory_mb == 0);
+  assert(ParseSpec(R"({"name":"app","image":"alpine","cpu_quota":150,"memory_mb":64})", spec, error));
+  assert(spec.cpu_quota == 150 && spec.memory_mb == 64);
+  const auto restored = ParseMachineObject(SerializeSpec(spec));
+  assert(restored.cpu_quota == 150 && restored.memory_mb == 64);
+  assert(ResourceProperties(spec) == std::vector<std::string>({"CPUQuota=150%", "MemoryMax=64M"}));
+  assert(ResourceProperties(MachineSpec{}) == std::vector<std::string>({"CPUQuota=", "MemoryMax=infinity"}));
+  for (const auto *invalid : {
+      R"({"name":"app","image":"alpine","cpu_quota":-1})",
+      R"({"name":"app","image":"alpine","cpu_quota":6401})",
+      R"({"name":"app","image":"alpine","cpu_quota":"100"})",
+      R"({"name":"app","image":"alpine","cpu_quota":1.5})",
+      R"({"name":"app","image":"alpine","memory_mb":15})",
+      R"({"name":"app","image":"alpine","memory_mb":1048577})",
+      R"({"name":"app","image":"alpine","memory_mb":999999999999999999999999999})"})
+    assert(!ParseSpec(invalid, spec, error));
+  assert(MachineUnit("app-log_test") == "systemd-nspawn@app-log_test.service");
+  assert(ParseSpec(R"({"name":"app","image":"alpine"})", spec, error));
   spec.command = "sleep infinity\n[Files]\nBind=/";
   assert(!ValidSpec(spec, error));
 

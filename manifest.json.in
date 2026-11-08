@@ -63,6 +63,7 @@
     "list": {},
     "list_images": {},
     "progress": {},
+    "logs": {},
     "create": {},
     "update": {},
     "remove": {},

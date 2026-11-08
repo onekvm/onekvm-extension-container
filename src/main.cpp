@@ -286,7 +286,8 @@ bool PidNamespaceAvailable() {
 }
 
 bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
-                std::string &error, int timeout_seconds = kCommandTimeoutSeconds) {
+                std::string &error, int timeout_seconds = kCommandTimeoutSeconds,
+                std::size_t output_limit = 8192, bool keep_tail = false) {
   if (arguments.empty() || arguments.size() > 32)
     return false;
   if (timeout_seconds < 1)
@@ -322,6 +323,15 @@ bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
   if (flags >= 0)
     fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
   output.clear();
+  auto append_output = [&](const char *buffer, std::size_t size) {
+    if (keep_tail) {
+      output.append(buffer, size);
+      if (output.size() > output_limit)
+        output.erase(0, output.size() - output_limit);
+    } else if (output.size() + size <= output_limit) {
+      output.append(buffer, size);
+    }
+  };
   const std::time_t deadline = std::time(nullptr) + timeout_seconds;
   int status = 0;
   bool reaped = false;
@@ -344,8 +354,8 @@ bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
     if (ready > 0 && (pfd.revents & POLLIN)) {
       char buffer[512];
       const ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
-      if (n > 0 && output.size() + static_cast<std::size_t>(n) <= 8192)
-        output.append(buffer, static_cast<std::size_t>(n));
+      if (n > 0)
+        append_output(buffer, static_cast<std::size_t>(n));
     }
     const pid_t done = waitpid(child, &status, WNOHANG);
     if (done == child)
@@ -360,8 +370,7 @@ bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
     char buffer[512];
     const ssize_t n = read(pipefd[0], buffer, sizeof(buffer));
     if (n > 0) {
-      if (output.size() + static_cast<std::size_t>(n) <= 8192)
-        output.append(buffer, static_cast<std::size_t>(n));
+      append_output(buffer, static_cast<std::size_t>(n));
       continue;
     }
     break;
@@ -704,11 +713,29 @@ struct MachineSpec {
   std::string network;
   std::string ports;
   std::string command;
+  int cpu_quota = 0;
+  int memory_mb = 0;
   std::vector<MachineMount> mounts;
 };
 
 bool ValidSpec(const MachineSpec &spec, std::string &error);
 bool NspawnPathApplied(const std::string &path);
+
+int ParseResourceLimit(std::string_view object, std::string_view key, int maximum) {
+  std::string_view encoded;
+  if (!FindObjectMember(object, key, encoded)) return 0;
+  if (encoded.empty()) return -1;
+  std::size_t end = static_cast<std::size_t>(encoded.data() - object.data()) + encoded.size();
+  SkipWhitespace(object, end);
+  if (end < object.size() && object[end] != ',' && object[end] != '}') return -1;
+  int value = 0;
+  for (const char character : encoded) {
+    if (character < '0' || character > '9') return -1;
+    value = value * 10 + character - '0';
+    if (value > maximum) return -1;
+  }
+  return value;
+}
 
 MachineSpec ParseMachineObject(std::string_view object) {
   MachineSpec spec;
@@ -717,6 +744,8 @@ MachineSpec ParseMachineObject(std::string_view object) {
   ObjectString(object, "network", spec.network);
   ObjectString(object, "ports", spec.ports);
   ObjectString(object, "command", spec.command);
+  spec.cpu_quota = ParseResourceLimit(object, "cpu_quota", 6400);
+  spec.memory_mb = ParseResourceLimit(object, "memory_mb", 1048576);
   if (spec.network != "port-forward")
     spec.network = "host";
   std::string_view mounts;
@@ -767,7 +796,9 @@ std::string SerializeSpec(const MachineSpec &spec) {
        << JSONEscape(spec.image) << "\",\"network\":\""
        << JSONEscape(spec.network == "port-forward" ? "port-forward" : "host")
        << "\",\"ports\":\"" << JSONEscape(spec.ports)
-       << "\",\"command\":\"" << JSONEscape(spec.command) << "\",\"mounts\":[";
+       << "\",\"command\":\"" << JSONEscape(spec.command)
+       << "\",\"cpu_quota\":" << spec.cpu_quota
+       << ",\"memory_mb\":" << spec.memory_mb << ",\"mounts\":[";
   bool first = true;
   for (const MachineMount &mount : spec.mounts) {
     if (!first)
@@ -871,6 +902,11 @@ bool ValidPorts(std::string_view ports) {
 }
 
 bool ValidSpec(const MachineSpec &spec, std::string &error) {
+  if (spec.cpu_quota < 0 || spec.cpu_quota > 6400 || spec.memory_mb < 0 ||
+      spec.memory_mb > 1048576 || (spec.memory_mb > 0 && spec.memory_mb < 16)) {
+    error = "CPU quota must be 0-6400 percent; memory must be 0 or 16-1048576 MiB";
+    return false;
+  }
   if (spec.command.size() > 1024 || std::any_of(spec.command.begin(), spec.command.end(),
       [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
     error = "command must be a single line of at most 1024 characters";
@@ -1192,10 +1228,27 @@ bool GuestIPv4(const std::string &host, unsigned prefix, std::string &guest) {
   return true;
 }
 
+std::string MachineUnit(const std::string &name) {
+  return "systemd-nspawn@" + name + ".service";
+}
+
+std::vector<std::string> ResourceProperties(const MachineSpec &spec) {
+  return {"CPUQuota=" + (spec.cpu_quota ? std::to_string(spec.cpu_quota) + "%" : ""),
+          "MemoryMax=" + (spec.memory_mb ? std::to_string(spec.memory_mb) + "M" : "infinity")};
+}
+
+bool ConfigureResources(const MachineSpec &spec, std::string &error) {
+  std::vector<std::string> command = {"/usr/bin/systemctl", "--runtime", "set-property", MachineUnit(spec.name)};
+  const auto properties = ResourceProperties(spec);
+  command.insert(command.end(), properties.begin(), properties.end());
+  std::string output;
+  return RunCommand(command, output, error, 3);
+}
+
 bool StopMachine(const std::string &name, std::string &output, std::string &error) {
   const std::string registration = "/run/systemd/machines/" + name;
   if (!PathExists(registration)) return true;
-  const std::string unit = "systemd-nspawn@" + name + ".service";
+  const std::string unit = MachineUnit(name);
   auto stopped = [&]() {
     std::string ignored, ignored_error;
     // Wait for supervisor cleanup before clearing the exit status of a
@@ -1716,6 +1769,31 @@ bool Controller(std::string &error) {
     return false;
   }
 
+  if (method == "logs") {
+    MachineSpec spec;
+    if (!LoadSpec(name, spec)) {
+      error = "container not found";
+      return false;
+    }
+    std::string output, command_error;
+    constexpr std::size_t limit = 64 * 1024;
+    if (!RunCommand({"/usr/bin/journalctl", "--no-pager", "--quiet", "--no-hostname",
+                     "--output=short-iso", "--lines=200", "--unit=" + MachineUnit(name)},
+                    output, command_error, 4, limit, true)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) + "\"}");
+      return true;
+    }
+    if (output.size() == limit) {
+      const auto newline = output.find('\n');
+      if (newline != std::string::npos && newline + 1 < output.size()) output.erase(0, newline + 1);
+      else while (!output.empty() && (static_cast<unsigned char>(output.front()) & 0xc0) == 0x80)
+        output.erase(0, 1);
+    }
+    PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) +
+                "\",\"output\":\"" + JSONEscape(output) + "\"}");
+    return true;
+  }
+
   if (method == "remove") {
     std::string output;
     std::string command_error;
@@ -1773,11 +1851,19 @@ bool Controller(std::string &error) {
     spec.network = "host";
     LoadSpec(name, spec);
     spec.name = name;
+    if (method == "start" && PathExists(("/run/systemd/machines/" + name).c_str())) {
+      PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) + "\"}");
+      return true;
+    }
     std::string nspawn_path;
     if (method == "start")
       nspawn_path = WriteNspawnFile(spec);
     std::string output;
     std::string command_error;
+    if (method == "start" && !ConfigureResources(spec, command_error)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) + "\"}");
+      return true;
+    }
     const bool success = method == "start"
         ? RunCommand({"/usr/bin/machinectl", "start", name}, output, command_error)
         : StopMachine(name, output, command_error);

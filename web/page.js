@@ -2,7 +2,7 @@
   const runtime = window.OneKVMPluginUI.v1
   const { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } = runtime.vue
   const {
-    NAlert, NButton, NCheckbox, NEmpty, NInput, NModal, NProgress, NSelect, NSpace,
+    NAlert, NButton, NCheckbox, NEmpty, NInput, NInputNumber, NModal, NProgress, NSelect, NSpace, NSpin,
     NTabPane, NTabs, NTag, useDialog, useMessage,
   } = runtime.naive
   const namePattern = /^[a-z0-9][a-z0-9_-]{0,63}$/
@@ -69,6 +69,15 @@
       createFrom: '建立容器',
       usedBy: '已被容器使用',
       imageReady: '可用',
+      logs: '日誌',
+      noLogs: '尚無日誌。',
+      autoRefresh: '自動重新整理',
+      recentLogs: '最近 200 行',
+      close: '關閉',
+      cpuQuota: 'CPU 配額（%）',
+      memoryLimit: '記憶體上限（MiB）',
+      unlimited: '不限制',
+      resourcesHint: '留空不限制；100% 為一個 CPU 核心。下次啟動容器時生效。',
     },
     zh: {
       title: '容器管理',
@@ -131,6 +140,15 @@
       createFrom: '创建容器',
       usedBy: '已被容器使用',
       imageReady: '可用',
+      logs: '日志',
+      noLogs: '暂无日志。',
+      autoRefresh: '自动刷新',
+      recentLogs: '最近 200 行',
+      close: '关闭',
+      cpuQuota: 'CPU 配额（%）',
+      memoryLimit: '内存上限（MiB）',
+      unlimited: '不限制',
+      resourcesHint: '留空不限制；100% 为一个 CPU 核心。下次启动容器时生效。',
     },
     en: {
       title: 'Container manager',
@@ -193,6 +211,15 @@
       createFrom: 'Create container',
       usedBy: 'Used by a container',
       imageReady: 'Available',
+      logs: 'Logs',
+      noLogs: 'No logs yet.',
+      autoRefresh: 'Auto refresh',
+      recentLogs: 'Latest 200 lines',
+      close: 'Close',
+      cpuQuota: 'CPU quota (%)',
+      memoryLimit: 'Memory limit (MiB)',
+      unlimited: 'Unlimited',
+      resourcesHint: 'Leave empty for no limit; 100% is one CPU core. Applies when the container next starts.',
     },
   })
 
@@ -214,6 +241,8 @@
       network: item?.network === 'port-forward' ? 'port-forward' : 'host',
       ports: typeof item?.ports === 'string' ? item.ports.slice(0, 128) : '',
       command: typeof item?.command === 'string' ? item.command.slice(0, 1024) : '',
+      cpu_quota: Number(item?.cpu_quota) || 0,
+      memory_mb: Number(item?.memory_mb) || 0,
       mounts: parseMounts(item?.mounts),
       state: item?.state === 'running' || item?.state === 'stopped' ? item.state : 'missing',
       image_present: item?.image_present === true,
@@ -235,6 +264,8 @@
       network: draft.network === 'port-forward' ? 'port-forward' : 'host',
       ports: String(draft.ports || '').trim(),
       command: String(draft.command || '').trim(),
+      cpu_quota: Number(draft.cpu_quota) || 0,
+      memory_mb: Number(draft.memory_mb) || 0,
       mounts: (draft.mounts || []).map((item) => ({
         source: String(item.source || '').trim(),
         target: String(item.target || '').trim(),
@@ -248,7 +279,7 @@
   }
 
   function emptyDraft() {
-    return { name: '', image: '', image_source: 'remote', from_image: '', network: 'host', ports: '', command: '', mounts: [], pull: true }
+    return { name: '', image: '', image_source: 'remote', from_image: '', network: 'host', ports: '', command: '', cpu_quota: 0, memory_mb: 0, mounts: [], pull: true }
   }
 
   function emptyImageDraft() {
@@ -282,6 +313,60 @@
     return url.toString()
   }
 
+  const ContainerLogs = defineComponent({
+    name: 'ContainerLogs',
+    props: { host: { type: Object, required: true }, name: { type: String, required: true } },
+    setup(props) {
+      const output = ref('')
+      const error = ref('')
+      const loading = ref(true)
+      const automatic = ref(true)
+      const logHost = ref(null)
+      let active = true
+      let pending = false
+      let timer = null
+      async function refresh(showLoading = false) {
+        if (pending || !active) return
+        pending = true
+        if (showLoading) loading.value = true
+        try {
+          const result = await props.host.invoke('logs', { name: props.name })
+          if (!active) return
+          if (result?.ok === false) throw new Error(result.error || labels.noLogs)
+          const element = logHost.value
+          const atBottom = !element || element.scrollHeight - element.scrollTop - element.clientHeight < 32
+          output.value = typeof result?.output === 'string' ? result.output : ''
+          error.value = ''
+          await nextTick()
+          if (active && atBottom && logHost.value) logHost.value.scrollTop = logHost.value.scrollHeight
+        } catch (reason) {
+          if (active) error.value = reason instanceof Error ? reason.message : String(reason)
+        } finally {
+          pending = false
+          if (active) loading.value = false
+        }
+      }
+      onMounted(() => {
+        void refresh()
+        timer = window.setInterval(() => { if (automatic.value) void refresh() }, 3000)
+      })
+      onBeforeUnmount(() => { active = false; window.clearInterval(timer) })
+      return () => h('div', { class: 'cm-logs' }, [
+        h('div', { class: 'cm-log-toolbar' }, [
+          h('small', labels.recentLogs),
+          h(NSpace, { align: 'center' }, { default: () => [
+            h(NCheckbox, { checked: automatic.value, 'onUpdate:checked': value => { automatic.value = value } }, { default: () => labels.autoRefresh }),
+            h(NButton, { size: 'small', loading: loading.value, onClick: () => refresh(true) }, { default: () => labels.refresh }),
+          ] }),
+        ]),
+        error.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => error.value }) : null,
+        h(NSpin, { show: loading.value }, { default: () =>
+          h('pre', { class: 'cm-log-body', ref: logHost, tabindex: 0, role: 'log', 'aria-label': `${labels.logs} · ${props.name}`, 'aria-busy': loading.value }, output.value || (loading.value ? '' : labels.noLogs)),
+        }),
+      ])
+    },
+  })
+
   const Page = defineComponent({
     name: 'ContainerManagerPage',
     props: { host: { type: Object, required: true } },
@@ -289,6 +374,8 @@
       const tab = ref('containers')
       const machines = ref([])
       const images = ref([])
+      const machinesLoading = ref(true)
+      const imagesLoading = ref(true)
       const busy = ref('')
       const error = ref('')
       const pulls = ref([])
@@ -301,6 +388,7 @@
       const termHost = ref(null)
       const termName = ref('')
       const connecting = ref(false)
+      const logsName = ref('')
       const message = useMessage()
       let dialog = null
       try {
@@ -327,6 +415,9 @@
         if (editorMode.value === 'create' && machines.value.some((item) => item.name === name)) return false
         if (editorMode.value === 'create' && draft.image_source === 'local'
           && !images.value.some((item) => item.name === draft.from_image)) return false
+        if (!Number.isInteger(draft.cpu_quota) || draft.cpu_quota < 0 || draft.cpu_quota > 6400) return false
+        if (!Number.isInteger(draft.memory_mb) || draft.memory_mb < 0 || draft.memory_mb > 1048576
+          || (draft.memory_mb > 0 && draft.memory_mb < 16)) return false
         return draft.mounts.every((mount) => {
           const source = String(mount.source || '').trim()
           const target = String(mount.target || '').trim()
@@ -351,6 +442,8 @@
       let resizeDisposable = null
       let pullTimer = null
       let listTimer = null
+      let machinesRequest = null
+      let imagesRequest = null
 
       function disposeTerminal() {
         dataDisposable?.dispose()
@@ -412,21 +505,39 @@
         return 'default'
       }
 
-      async function refreshMachines() {
-        try {
-          const result = await props.host.invoke('list', {})
-          machines.value = parseListed(result?.machines)
-        } catch (reason) {
-          error.value = reason instanceof Error ? reason.message : String(reason)
-        }
+      async function refreshMachines(showLoading = false) {
+        if (showLoading) machinesLoading.value = true
+        if (machinesRequest) return machinesRequest
+        machinesRequest = (async () => {
+          try {
+            const result = await props.host.invoke('list', {})
+            if (result?.ok === false) throw new Error(result.error)
+            machines.value = parseListed(result?.machines)
+          } catch (reason) {
+            error.value = reason instanceof Error ? reason.message : String(reason)
+          } finally {
+            machinesLoading.value = false
+            machinesRequest = null
+          }
+        })()
+        return machinesRequest
       }
-      async function refreshImages() {
-        try {
-          const result = await props.host.invoke('list_images', {})
-          images.value = parseImages(result?.images)
-        } catch (reason) {
-          error.value = reason instanceof Error ? reason.message : String(reason)
-        }
+      async function refreshImages(showLoading = false) {
+        if (showLoading) imagesLoading.value = true
+        if (imagesRequest) return imagesRequest
+        imagesRequest = (async () => {
+          try {
+            const result = await props.host.invoke('list_images', {})
+            if (result?.ok === false) throw new Error(result.error)
+            images.value = parseImages(result?.images)
+          } catch (reason) {
+            error.value = reason instanceof Error ? reason.message : String(reason)
+          } finally {
+            imagesLoading.value = false
+            imagesRequest = null
+          }
+        })()
+        return imagesRequest
       }
       async function refreshPulls() {
         try {
@@ -438,8 +549,8 @@
           stopPullPoll()
         }
       }
-      async function refreshAll() {
-        await Promise.all([refreshMachines(), refreshImages(), refreshPulls()])
+      async function refreshAll(showLoading = true) {
+        await Promise.all([refreshMachines(showLoading), refreshImages(showLoading), refreshPulls()])
       }
 
       function openCreate() {
@@ -471,6 +582,8 @@
           network: item.network,
           ports: item.ports,
           command: item.command,
+          cpu_quota: item.cpu_quota,
+          memory_mb: item.memory_mb,
           mounts: item.mounts.map((mount) => ({ ...mount })),
           pull: false,
         }
@@ -622,6 +735,7 @@
         }
       }
       async function invoke(method, item) {
+        if ((method === 'start' && item.state === 'running') || (method === 'stop' && item.state !== 'running')) return
         const name = item.name.trim()
         if (!namePattern.test(name) || busy.value) return
         if (!enabled.value) {
@@ -709,7 +823,7 @@
         }, 3000)
       })
       watch(enabled, (value) => {
-        if (!value) closeTerminal()
+        if (!value) { closeTerminal(); logsName.value = '' }
         else void refreshAll()
       })
       onBeforeUnmount(() => {
@@ -720,6 +834,9 @@
 
       function field(label, control) {
         return h('label', { class: 'cm-field' }, [h('span', label), control])
+      }
+      function listPanel(loading, children) {
+        return h(NSpin, { show: loading }, { default: () => h('article', { class: 'cm-list', 'aria-busy': loading }, children) })
       }
       function pullBlock(name) {
         const pull = pullStatus(name)
@@ -735,9 +852,9 @@
           h('h2', labels.title),
           h(NSpace, { size: 'small' }, {
             default: () => [
-              h(NButton, { size: 'small', onClick: refreshAll }, { default: () => labels.refresh }),
+              h(NButton, { size: 'small', loading: machinesLoading.value || imagesLoading.value, onClick: () => refreshAll() }, { default: () => labels.refresh }),
               tab.value === 'containers'
-                ? h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || !enabled.value }, { default: () => labels.create })
+                ? h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || machinesLoading.value || imagesLoading.value || !enabled.value }, { default: () => labels.create })
                 : null,
             ],
           }),
@@ -746,10 +863,10 @@
         h(NTabs, { value: tab.value, type: 'line', 'onUpdate:value': (value) => { tab.value = value } }, {
           default: () => [
             h(NTabPane, { name: 'containers', tab: labels.listTitle }, {
-              default: () => h('article', { class: 'cm-list' }, [
-                machines.value.length === 0
+              default: () => listPanel(machinesLoading.value, [
+                machines.value.length === 0 && !machinesLoading.value
                   ? h(NEmpty, { description: labels.empty }, {
-                    extra: () => h(NButton, { size: 'small', type: 'primary', disabled: !enabled.value, onClick: openCreate }, { default: () => labels.create }),
+                    extra: () => h(NButton, { size: 'small', type: 'primary', disabled: imagesLoading.value || !enabled.value, onClick: openCreate }, { default: () => labels.create }),
                   })
                   : machines.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
                     h('div', { class: 'cm-card-head' }, [
@@ -759,14 +876,16 @@
                         h('div', { class: 'cm-meta' }, [
                           item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
                           item.mounts.length ? ` · ${item.mounts.length} ${labels.mounts}` : '',
+                          item.cpu_quota ? ` · CPU ${item.cpu_quota}%` : '',
+                          item.memory_mb ? ` · ${item.memory_mb} MiB` : '',
                         ].join('')),
                       ]),
                       h(NTag, { size: 'small', type: stateType(item) }, { default: () => stateLabel(item) }),
                     ]),
                     h(NSpace, { size: 'small', wrap: true }, {
                       default: () => [
-                        h(NButton, { size: 'small', disabled: item.state === 'missing' && !item.image_present, onClick: () => invoke('start', item), loading: busy.value === `start-${item.name}` }, { default: () => labels.start }),
-                        h(NButton, { size: 'small', disabled: item.state !== 'running', onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.name}` }, { default: () => labels.stop }),
+                        h(NButton, { size: 'small', disabled: item.state === 'running' || !item.image_present || !!busy.value || !enabled.value || pullActive(pullStatus(item.name)), onClick: () => invoke('start', item), loading: busy.value === `start-${item.name}` }, { default: () => labels.start }),
+                        h(NButton, { size: 'small', disabled: item.state !== 'running' || !!busy.value || !enabled.value, onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.name}` }, { default: () => labels.stop }),
                         h(NButton, {
                           size: 'small',
                           type: termOpen.value && termName.value === item.name ? 'primary' : 'default',
@@ -774,7 +893,8 @@
                           loading: connecting.value && termName.value === item.name,
                           onClick: () => openTerminal(item),
                         }, { default: () => labels.connect }),
-                        h(NButton, { size: 'small', onClick: () => openEdit(item) }, { default: () => labels.edit }),
+                        h(NButton, { size: 'small', disabled: !enabled.value, onClick: () => { logsName.value = item.name } }, { default: () => labels.logs }),
+                        h(NButton, { size: 'small', disabled: !!busy.value || !enabled.value, onClick: () => openEdit(item) }, { default: () => labels.edit }),
                         h(NButton, { size: 'small', type: 'error', ghost: true, loading: busy.value === `remove-${item.name}`, onClick: () => confirmRemove(item) }, { default: () => labels.remove }),
                       ],
                     }),
@@ -783,11 +903,11 @@
               ]),
             }),
             h(NTabPane, { name: 'images', tab: labels.imagesTitle }, {
-              default: () => h('article', { class: 'cm-list' }, [
+              default: () => listPanel(imagesLoading.value, [
                 h('header', { class: 'cm-tab-actions' }, [
                   h(NButton, { type: 'primary', disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
                 ]),
-                images.value.length === 0 && visibleImagePulls.value.length === 0
+                images.value.length === 0 && visibleImagePulls.value.length === 0 && !imagesLoading.value
                   ? h(NEmpty, { description: labels.emptyImages })
                   : null,
                 images.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
@@ -800,7 +920,7 @@
                   ]),
                   h(NSpace, { size: 'small', wrap: true }, {
                     default: () => [
-                      h(NButton, { size: 'small', onClick: () => openCreateFromImage(item), disabled: machines.value.length >= 16 }, { default: () => labels.createFrom }),
+                      h(NButton, { size: 'small', onClick: () => openCreateFromImage(item), disabled: machines.value.length >= 16 || machinesLoading.value || !enabled.value }, { default: () => labels.createFrom }),
                       h(NButton, { size: 'small', type: 'error', ghost: true, loading: busy.value === `remove_image-${item.name}`, onClick: () => confirmRemoveImage(item) }, { default: () => labels.remove }),
                     ],
                   }),
@@ -820,6 +940,16 @@
               ]),
             }),
           ],
+        }),
+        h(NModal, {
+          show: !!logsName.value,
+          'onUpdate:show': value => { if (!value) logsName.value = '' },
+          preset: 'card',
+          title: `${labels.logs} · ${logsName.value}`,
+          style: { width: 'min(920px, 94vw)' },
+        }, {
+          default: () => logsName.value ? h(ContainerLogs, { key: logsName.value, host: props.host, name: logsName.value }) : null,
+          footer: () => h(NButton, { onClick: () => { logsName.value = '' } }, { default: () => labels.close }),
         }),
         h(NModal, {
           show: termOpen.value,
@@ -890,6 +1020,19 @@
               options: networkOptions,
               'onUpdate:value': (value) => { editor.value.network = value },
             })),
+            h('div', { class: 'cm-resources' }, [
+              field(labels.cpuQuota, h(NInputNumber, {
+                value: editor.value.cpu_quota || null, min: 1, max: 6400, precision: 0, clearable: true,
+                placeholder: labels.unlimited,
+                'onUpdate:value': value => { editor.value.cpu_quota = value || 0 },
+              })),
+              field(labels.memoryLimit, h(NInputNumber, {
+                value: editor.value.memory_mb || null, min: 16, max: 1048576, precision: 0, clearable: true,
+                placeholder: labels.unlimited,
+                'onUpdate:value': value => { editor.value.memory_mb = value || 0 },
+              })),
+            ]),
+            h('small', { class: 'cm-resource-hint' }, labels.resourcesHint),
             editor.value.network === 'port-forward'
               ? field(labels.ports, h(NInput, {
                 value: editor.value.ports,
@@ -969,7 +1112,7 @@
       .cm-header { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
       .cm-header h2 { margin: 0; font-size: 20px; }
       .cm-copy { margin: 6px 0 0; color: var(--n-text-color-3, #888); }
-      .cm-list { display: grid; gap: 10px; padding-top: 8px; }
+      .cm-list { display: grid; gap: 10px; padding-top: 8px; min-height: 96px; }
       .cm-tab-actions { display: flex; justify-content: flex-end; }
       .cm-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--n-border-color, #444); border-radius: 8px; }
       .cm-card-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
@@ -987,6 +1130,11 @@
       .cm-field-head > span { font-size: 13px; font-weight: 600; }
       .cm-image-source { width: 110px; }
       .cm-mount { display: grid; gap: 6px; }
+      .cm-resources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+      .cm-resource-hint { color: var(--n-text-color-3, #888); }
+      .cm-logs { display: grid; gap: 12px; }
+      .cm-log-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
+      .cm-log-body { box-sizing: border-box; height: min(60vh, 480px); min-height: 120px; margin: 0; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--n-color, #11161a); border: 1px solid var(--n-border-color, #444); border-radius: 6px; font-size: 12px; line-height: 1.6; }
     `],
   })
 })()
