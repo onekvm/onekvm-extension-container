@@ -1,7 +1,9 @@
 #include "term.hpp"
 
+#include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -284,7 +287,7 @@ bool PidNamespaceAvailable() {
 
 bool RunCommand(const std::vector<std::string> &arguments, std::string &output,
                 std::string &error, int timeout_seconds = kCommandTimeoutSeconds) {
-  if (arguments.empty() || arguments.size() > 8)
+  if (arguments.empty() || arguments.size() > 32)
     return false;
   if (timeout_seconds < 1)
     timeout_seconds = 1;
@@ -700,6 +703,7 @@ struct MachineSpec {
   std::string image;
   std::string network;
   std::string ports;
+  std::string command;
   std::vector<MachineMount> mounts;
 };
 
@@ -712,6 +716,7 @@ MachineSpec ParseMachineObject(std::string_view object) {
   ObjectString(object, "image", spec.image);
   ObjectString(object, "network", spec.network);
   ObjectString(object, "ports", spec.ports);
+  ObjectString(object, "command", spec.command);
   if (spec.network != "port-forward")
     spec.network = "host";
   std::string_view mounts;
@@ -761,7 +766,8 @@ std::string SerializeSpec(const MachineSpec &spec) {
   body << "{\"name\":\"" << JSONEscape(spec.name) << "\",\"image\":\""
        << JSONEscape(spec.image) << "\",\"network\":\""
        << JSONEscape(spec.network == "port-forward" ? "port-forward" : "host")
-       << "\",\"ports\":\"" << JSONEscape(spec.ports) << "\",\"mounts\":[";
+       << "\",\"ports\":\"" << JSONEscape(spec.ports)
+       << "\",\"command\":\"" << JSONEscape(spec.command) << "\",\"mounts\":[";
   bool first = true;
   for (const MachineMount &mount : spec.mounts) {
     if (!first)
@@ -865,6 +871,11 @@ bool ValidPorts(std::string_view ports) {
 }
 
 bool ValidSpec(const MachineSpec &spec, std::string &error) {
+  if (spec.command.size() > 1024 || std::any_of(spec.command.begin(), spec.command.end(),
+      [](unsigned char c) { return c < 0x20 || c == 0x7f; })) {
+    error = "command must be a single line of at most 1024 characters";
+    return false;
+  }
   if (!ValidMachineName(spec.name)) {
     error = "machine name must be 1-64 lowercase letters, digits, '-' or '_'";
     return false;
@@ -891,7 +902,6 @@ bool ValidSpec(const MachineSpec &spec, std::string &error) {
 void RemoveNspawnFiles(const std::string &name) {
   const std::string paths[] = {
       NspawnDir() + "/" + name + ".nspawn",
-      "/var/lib/machines/" + name + ".nspawn",
       "/etc/systemd/nspawn/" + name + ".nspawn",
   };
   for (const std::string &path : paths) {
@@ -1034,9 +1044,68 @@ void PrintQueueImagePull(const std::string &name, const std::string &image) {
             << JSONEscape(name) << "\"}}";
 }
 
+// importctl translates OCI Entrypoint, Cmd, Env and WorkingDir into [Exec].
+// Keep that translation intact; only the extension's own settings go in /etc.
+std::string ImageExecSettings(const std::string &settings) {
+  std::istringstream input(settings);
+  std::string line, output;
+  bool exec = false;
+  while (std::getline(input, line)) {
+    if (!line.empty() && line.front() == '[')
+      exec = line == "[Exec]";
+    if (exec)
+      output += line + '\n';
+  }
+  return output;
+}
+
+bool CloneMountStack(const std::filesystem::path &source,
+                     const std::filesystem::path &target, std::string &error) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (!fs::is_directory(fs::symlink_status(source, ec)))
+    return false;
+  if (!fs::create_directory(target, ec)) {
+    error = ec ? ec.message() : "destination image already exists";
+    return false;
+  }
+  // Share immutable OCI layers. Each machine starts with a fresh writable
+  // layer; never copy the source container's live overlay or follow links.
+  for (const auto &entry : fs::directory_iterator(source, ec)) {
+    const auto name = entry.path().filename().string();
+    if (name.rfind("layer@", 0) != 0)
+      continue;
+    const auto link = fs::read_symlink(entry.path(), ec);
+    if (ec || link.string().rfind("../.oci-", 0) != 0 ||
+        link.string().find('/', 3) != std::string::npos) {
+      error = "invalid OCI layer link";
+      break;
+    }
+    fs::create_symlink(link, target / name, ec);
+    if (ec) break;
+  }
+  // Presence of rw selects a writable mount stack. nspawn creates its data
+  // and work subdirectories; without rw the cloned root stays read-only.
+  if (!ec && error.empty()) fs::create_directory(target / "rw", ec);
+  if (ec || !error.empty()) {
+    if (error.empty()) error = ec.message();
+    fs::remove_all(target, ec);
+    return false;
+  }
+  return true;
+}
+
 std::string WriteNspawnFile(const MachineSpec &spec) {
+  std::string image_settings;
+  ReadFile("/var/lib/machines/" + spec.name + ".nspawn", image_settings);
   std::ostringstream body;
-  body << "[Exec]\nBoot=yes\nPrivateUsers=no\n\n[Network]\n";
+  body << ImageExecSettings(image_settings);
+  body << "\n[Exec]\nPrivateUsers=no\nResolvConf=copy-uplink\n";
+  if (image_settings.empty() && spec.command.empty())
+    body << "Boot=yes\n";
+  if (!spec.command.empty())
+    body << "Boot=no\nParameters=\nParameters=" << spec.command << '\n';
+  body << "\n[Network]\n";
   if (spec.network == "port-forward") {
     body << "Private=yes\nVirtualEthernet=yes\n";
     std::string ports = spec.ports;
@@ -1056,7 +1125,7 @@ std::string WriteNspawnFile(const MachineSpec &spec) {
       begin = comma + 1;
     }
   } else {
-    body << "Private=no\n";
+    body << "Private=no\nVirtualEthernet=no\n";
   }
   body << "\n[Files]\n";
   for (const MachineMount &mount : spec.mounts) {
@@ -1069,7 +1138,6 @@ std::string WriteNspawnFile(const MachineSpec &spec) {
   std::vector<std::string> destinations;
   if (EnsureDirectory(NspawnDir()))
     destinations.push_back(NspawnDir() + "/" + spec.name + ".nspawn");
-  destinations.push_back("/var/lib/machines/" + spec.name + ".nspawn");
   destinations.push_back("/etc/systemd/nspawn/" + spec.name + ".nspawn");
   std::string written;
   for (const std::string &path : destinations) {
@@ -1096,6 +1164,128 @@ bool NspawnPathApplied(const std::string &path) {
   return path.rfind("/etc/systemd/nspawn/", 0) == 0 ||
          path.rfind("/run/systemd/nspawn/", 0) == 0 ||
          path.rfind("/var/lib/machines/", 0) == 0;
+}
+
+unsigned ObjectUnsigned(std::string_view object, std::string_view key) {
+  std::string_view encoded;
+  if (!FindObjectMember(object, key, encoded)) return 0;
+  const std::string value(encoded);
+  char *end = nullptr;
+  const unsigned long number = std::strtoul(value.c_str(), &end, 10);
+  return end != value.c_str() && *end == '\0' && number <= UINT32_MAX
+      ? static_cast<unsigned>(number) : 0;
+}
+
+bool GuestIPv4(const std::string &host, unsigned prefix, std::string &guest) {
+  in_addr address{};
+  if (prefix == 0 || prefix > 30 || inet_pton(AF_INET, host.c_str(), &address) != 1)
+    return false;
+  const uint32_t ip = ntohl(address.s_addr);
+  const uint32_t mask = UINT32_MAX << (32 - prefix);
+  uint32_t candidate = (ip & mask) + 1;
+  if (candidate == ip) ++candidate;
+  if (candidate >= ((ip & mask) | ~mask)) return false;
+  address.s_addr = htonl(candidate);
+  char buffer[INET_ADDRSTRLEN];
+  if (!inet_ntop(AF_INET, &address, buffer, sizeof(buffer))) return false;
+  guest = buffer;
+  return true;
+}
+
+bool StopMachine(const std::string &name, std::string &output, std::string &error) {
+  const std::string registration = "/run/systemd/machines/" + name;
+  if (!PathExists(registration)) return true;
+  const std::string unit = "systemd-nspawn@" + name + ".service";
+  auto stopped = [&]() {
+    std::string ignored, ignored_error;
+    // Wait for supervisor cleanup before clearing the exit status of a
+    // deliberately terminated PID 1. A successful user stop is not a failure.
+    RunCommand({"/usr/bin/systemctl", "stop", unit}, ignored, ignored_error, 2);
+    RunCommand({"/usr/bin/systemctl", "reset-failed", unit}, ignored, ignored_error, 2);
+    return true;
+  };
+  // machinectl stop requests an init-system shutdown, which OCI applications
+  // do not implement. Stopping nspawn forwards the image's KillSignal instead.
+  if (!RunCommand({"/usr/bin/systemctl", "--no-block", "stop", unit}, output, error)) return false;
+  for (unsigned attempt = 0; attempt < 50; ++attempt) {
+    if (!PathExists(registration)) return stopped();
+    usleep(100000);
+  }
+  // A program such as sleep may ignore termination when it is namespace PID 1.
+  if (!RunCommand({"/usr/bin/machinectl", "terminate", name}, output, error))
+    return !PathExists(registration) && stopped();
+  for (unsigned attempt = 0; attempt < 20; ++attempt) {
+    if (!PathExists(registration)) return stopped();
+    usleep(100000);
+  }
+  error = "container did not stop";
+  return false;
+}
+
+bool ConfigureNetwork(const MachineSpec &spec, std::string &error) {
+  if (spec.network != "port-forward") return true;
+  std::string output;
+  if (!RunCommand({"/usr/bin/machinectl", "show", "--property=Leader", "--value", spec.name},
+                  output, error)) return false;
+  const std::string leader = LastDetailLine(output);
+  if (leader.empty() || leader == "0" || leader.find_first_not_of("0123456789") != std::string::npos) {
+    error = "container exited before networking was ready";
+    return false;
+  }
+  const std::string ip = FileExists("/usr/sbin/ip") ? "/usr/sbin/ip" : "/sbin/ip";
+  auto guest_command = [&](const std::vector<std::string> &args) {
+    std::vector<std::string> command = {"/usr/bin/nsenter", "--target", leader, "--net", ip};
+    command.insert(command.end(), args.begin(), args.end());
+    return RunCommand(command, output, error);
+  };
+  if (!guest_command({"link", "set", "host0", "up"}) ||
+      !guest_command({"-j", "link", "show", "host0"})) return false;
+  const auto links = JsonArrayObjects(output);
+  if (links.empty()) { error = "container has no veth interface"; return false; }
+  const unsigned index = ObjectUnsigned(links.front(), "link_index");
+  char interface[IF_NAMESIZE];
+  if (!index || !if_indextoname(index, interface)) {
+    error = "could not find container host interface";
+    return false;
+  }
+  // Appliance images release udev after boot; newly created veth devices
+  // otherwise remain pending in networkd. Use the same coldplug as AP setup.
+  if (FileExists("/usr/lib/systemd/system/onekvm-udev-coldplug.service") &&
+      !RunCommand({"/usr/bin/systemctl", "start", "onekvm-udev-coldplug.service"}, output, error, 6))
+    return false;
+  if (!if_indextoname(index, interface)) {
+    error = "container interface disappeared during network setup";
+    return false;
+  }
+  std::string settings;
+  ReadFile("/var/lib/machines/" + spec.name + ".nspawn", settings);
+  if (settings.find("Boot=no") == std::string::npos && spec.command.empty())
+    return true; // System containers run their own DHCP client.
+  // OCI application images have no network daemon. Assign a guest address
+  // from networkd's per-veth subnet; nspawn then installs its Port= rules.
+  std::string gateway, guest;
+  unsigned prefix = 0;
+  for (unsigned attempt = 0; attempt < 40; ++attempt) {
+    if (!RunCommand({ip, "-j", "-4", "addr", "show", "dev", interface}, output, error)) return false;
+    for (const auto link : JsonArrayObjects(output)) {
+      std::string_view addresses;
+      if (!FindObjectMember(link, "addr_info", addresses)) continue;
+      for (const auto address : JsonArrayObjects(addresses)) {
+        std::string family, scope;
+        ObjectString(address, "family", family);
+        ObjectString(address, "scope", scope);
+        if (family != "inet" || scope != "global") continue;
+        ObjectString(address, "local", gateway);
+        prefix = ObjectUnsigned(address, "prefixlen");
+        if (GuestIPv4(gateway, prefix, guest)) break;
+      }
+    }
+    if (!guest.empty()) break;
+    usleep(100000);
+  }
+  if (guest.empty()) { error = "container network did not receive a host subnet"; return false; }
+  return guest_command({"addr", "replace", guest + "/" + std::to_string(prefix), "dev", "host0"}) &&
+      guest_command({"route", "replace", "default", "via", gateway});
 }
 
 int RunPull(const std::string &name, const std::string &image) {
@@ -1474,8 +1664,30 @@ bool Controller(std::string &error) {
       if (method == "create" && from_image != spec.name) {
         std::string output;
         std::string command_error;
-        if (!RunCommand({"/usr/bin/machinectl", "clone", from_image, spec.name},
-                        output, command_error)) {
+        const std::string source = "/var/lib/machines/" + from_image;
+        const std::string target = "/var/lib/machines/" + spec.name;
+        bool cloned = false;
+        if (PathExists((source + ".mstack").c_str())) {
+          cloned = CloneMountStack(source + ".mstack", target + ".mstack", command_error);
+          if (cloned) {
+            std::error_code ec;
+            for (const auto *suffix : {".nspawn", ".oci-config"}) {
+              if (PathExists((source + suffix).c_str())) {
+                std::filesystem::copy_file(source + suffix, target + suffix, ec);
+                if (ec) { command_error = ec.message(); cloned = false; break; }
+              }
+            }
+            if (!cloned) {
+              std::filesystem::remove_all(target + ".mstack", ec);
+              unlink((target + ".nspawn").c_str());
+              unlink((target + ".oci-config").c_str());
+            }
+          }
+        } else {
+          cloned = RunCommand({"/usr/bin/machinectl", "clone", from_image, spec.name},
+                              output, command_error);
+        }
+        if (!cloned) {
           PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
                       "\"}");
           return true;
@@ -1507,7 +1719,10 @@ bool Controller(std::string &error) {
   if (method == "remove") {
     std::string output;
     std::string command_error;
-    RunCommand({"/usr/bin/machinectl", "stop", name}, output, command_error, 4);
+    if (!StopMachine(name, output, command_error)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) + "\"}");
+      return true;
+    }
     bool purge = true;
     ObjectBool(request, "purge", purge);
     std::string remove_error;
@@ -1531,7 +1746,10 @@ bool Controller(std::string &error) {
   if (method == "remove_image") {
     std::string output;
     std::string command_error;
-    RunCommand({"/usr/bin/machinectl", "stop", name}, output, command_error, 4);
+    if (!StopMachine(name, output, command_error)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) + "\"}");
+      return true;
+    }
     if (!RunCommand({"/usr/bin/machinectl", "remove", name}, output,
                     command_error, 4)) {
       std::cout << "{\"actions\":[{\"type\":\"remove\",\"name\":\""
@@ -1560,11 +1778,18 @@ bool Controller(std::string &error) {
       nspawn_path = WriteNspawnFile(spec);
     std::string output;
     std::string command_error;
-    const char *verb = method == "start" ? "start" : "stop";
-    if (!RunCommand({"/usr/bin/machinectl", verb, name}, output,
-                    command_error)) {
+    const bool success = method == "start"
+        ? RunCommand({"/usr/bin/machinectl", "start", name}, output, command_error)
+        : StopMachine(name, output, command_error);
+    if (!success) {
       PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) +
                   "\",\"nspawn\":\"" + JSONEscape(nspawn_path) + "\"}");
+      return true;
+    }
+    if (method == "start" && !ConfigureNetwork(spec, command_error)) {
+      std::string ignored, stop_error;
+      StopMachine(name, ignored, stop_error);
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) + "\"}");
       return true;
     }
     PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) +

@@ -23,22 +23,22 @@
   "homepage": "https://github.com/onekvm/onekvm-extension-container",
   "entrypoint": "bin/onekvm-container",
   "kernel_modules": ["bridge", "macvlan", "veth"],
-  "permissions": ["network"],
+  "permissions": ["network", "container-admin"],
   "capabilities": [],
   "services": [{
     "id": "term",
     "i18n": {
       "default": {
         "name": "Container terminal",
-        "description": "WebSocket PTY that attaches to a machine with machinectl shell."
+        "description": "Open a terminal in a running container."
       },
       "zh": {
         "name": "容器终端",
-        "description": "通过 WebSocket PTY 用 machinectl shell 接入机器。"
+        "description": "打开运行中容器的终端。"
       },
       "zh-TW": {
         "name": "容器終端",
-        "description": "透過 WebSocket PTY 用 machinectl shell 接入機器。"
+        "description": "開啟執行中容器的終端。"
       }
     }
   }],

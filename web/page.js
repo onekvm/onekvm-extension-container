@@ -19,6 +19,9 @@
       nameOptional: '本機名稱（可選）',
       nameHint: '留空則使用映像倉庫名。',
       image: 'OCI 映像',
+      command: '啟動命令（可選）',
+      commandPlaceholder: '留空使用映像的預設命令',
+      retry: '重試',
       localImage: '本機映像',
       network: '網路',
       netHost: 'Host',
@@ -59,7 +62,7 @@
       needXterm: '無法開啟終端機，請更新 OneKVM 網頁介面。',
       needEnabled: '請先啟用擴充。',
       termTitle: '容器終端',
-      imagePlaceholder: 'docker.io/riscv64/alpine:latest',
+      imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: '建立容器',
       usedBy: '已被容器使用',
     },
@@ -74,6 +77,9 @@
       nameOptional: '本地名称（可选）',
       nameHint: '留空则使用镜像仓库名。',
       image: 'OCI 镜像',
+      command: '启动命令（可选）',
+      commandPlaceholder: '留空使用镜像默认命令',
+      retry: '重试',
       localImage: '本地镜像',
       network: '网络',
       netHost: 'Host',
@@ -114,7 +120,7 @@
       needXterm: '无法打开终端，请更新 OneKVM 网页界面。',
       needEnabled: '请先启用扩展。',
       termTitle: '容器终端',
-      imagePlaceholder: 'docker.io/riscv64/alpine:latest',
+      imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: '创建容器',
       usedBy: '已被容器使用',
     },
@@ -129,6 +135,9 @@
       nameOptional: 'Local name (optional)',
       nameHint: 'Leave empty to use the image repository name.',
       image: 'OCI image',
+      command: 'Start command (optional)',
+      commandPlaceholder: 'Leave empty to use the image default command',
+      retry: 'Retry',
       localImage: 'Local image',
       network: 'Network',
       netHost: 'Host',
@@ -169,7 +178,7 @@
       needXterm: 'Unable to open the terminal. Update the OneKVM web interface.',
       needEnabled: 'Enable the extension first.',
       termTitle: 'Container terminal',
-      imagePlaceholder: 'docker.io/riscv64/alpine:latest',
+      imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: 'Create container',
       usedBy: 'Used by a container',
     },
@@ -192,6 +201,7 @@
       image: typeof item?.image === 'string' ? item.image.slice(0, 256) : '',
       network: item?.network === 'port-forward' ? 'port-forward' : 'host',
       ports: typeof item?.ports === 'string' ? item.ports.slice(0, 128) : '',
+      command: typeof item?.command === 'string' ? item.command.slice(0, 1024) : '',
       mounts: parseMounts(item?.mounts),
       state: item?.state === 'running' || item?.state === 'stopped' ? item.state : 'missing',
       image_present: item?.image_present === true,
@@ -214,6 +224,7 @@
       image: String(draft.image || '').trim(),
       network: draft.network === 'port-forward' ? 'port-forward' : 'host',
       ports: String(draft.ports || '').trim(),
+      command: String(draft.command || '').trim(),
       mounts: (draft.mounts || []).map((item) => ({
         source: String(item.source || '').trim(),
         target: String(item.target || '').trim(),
@@ -227,7 +238,7 @@
   }
 
   function emptyDraft() {
-    return { name: '', image: '', from_image: '', network: 'host', ports: '', mounts: [], pull: false }
+    return { name: '', image: '', from_image: '', network: 'host', ports: '', command: '', mounts: [], pull: true }
   }
 
   function emptyImageDraft() {
@@ -438,6 +449,7 @@
           from_image: '',
           network: item.network,
           ports: item.ports,
+          command: item.command,
           mounts: item.mounts.map((mount) => ({ ...mount })),
           pull: false,
         }
@@ -747,7 +759,7 @@
                 h('header', { class: 'cm-tab-actions' }, [
                   h(NButton, { type: 'primary', disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
                 ]),
-                images.value.length === 0 && !pulls.value.some(pullActive)
+                images.value.length === 0 && pulls.value.length === 0
                   ? h(NEmpty, { description: labels.emptyImages })
                   : null,
                 images.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
@@ -770,10 +782,16 @@
                   }),
                   pullBlock(item.name),
                 ])),
-                pulls.value.filter((entry) => pullActive(entry) && !images.value.some((item) => item.name === entry.name)).map((entry) => h('div', { key: `pull-${entry.name}`, class: 'cm-card' }, [
+                pulls.value.filter((entry) => !images.value.some((item) => item.name === entry.name)).map((entry) => h('div', { key: `pull-${entry.name}`, class: 'cm-card' }, [
                   h('div', { class: 'cm-name' }, entry.name),
                   h('code', entry.image || ''),
                   pullBlock(entry.name),
+                  entry.state === 'failed'
+                    ? h(NButton, { size: 'small', onClick: () => {
+                      imageEditor.value = { name: entry.name, image: entry.image }
+                      imageEditorOpen.value = true
+                    } }, { default: () => labels.retry })
+                    : null,
                 ])),
               ]),
             }),
@@ -832,6 +850,12 @@
                 }),
               ])
               : null,
+            field(labels.command, h(NInput, {
+              value: editor.value.command,
+              maxlength: 1024,
+              placeholder: labels.commandPlaceholder,
+              'onUpdate:value': (value) => { editor.value.command = value },
+            })),
             field(labels.network, h(NSelect, {
               value: editor.value.network,
               options: networkOptions,

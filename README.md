@@ -17,18 +17,24 @@ helpers and exposes a systemd-nspawn / `importctl` management page.
 - Checks that `systemd-nspawn` and `importctl` exist on the host.
 - Management page with separate container and image lists. Create, start,
   stop, and attach machines; pull and delete local nspawn images.
-  Specs live under extension DATA, not the 4 KiB settings blob. The sandbox
-  cannot write `/etc/systemd/nspawn`; the page reports `nspawn_applied` when
-  systemd will not load those drop-ins. Terminals open in a dedicated modal.
+  Specs live under extension DATA, not the 4 KiB settings blob. Network and
+  mount settings are applied through `/etc/systemd/nspawn`. OCI entrypoints
+  and environment are preserved; an optional start command overrides the image
+  default. OCI mount stacks share immutable layers with separate writable state.
+  Terminals open in a dedicated modal.
 - Lists, starts, and stops machines via `machinectl`.
 - Pulls OCI images with `importctl pull-oci` (needs host `systemd-container`
   and `libarchive`).
 - Opens a machine terminal on the management page. The page calls the host UI
   `OneKVMPluginUI.v1.xterm` runtime (do not bundle xterm.js) and the
   controller `ensure`s a WebSocket PTY on `term.sock`, proxied at
-  `/api/plugins/container/term`. The PTY runs `machinectl shell`.
+  `/api/plugins/container/term`. The PTY enters the running container's
+  namespaces and root directory, with `machinectl shell` as a fallback.
 
-The extension process is sandboxed. Container runtimes stay in host
+The extension requires the host's `container-admin` permission: its sandbox runs
+as root with writable container image and nspawn settings directories. Port
+forwarding also configures networking for OCI apps without a DHCP client.
+Container runtimes stay in host
 `systemd-container`; this package does not embed `nspawn`.
 
 ## Kernel module IPKs

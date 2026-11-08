@@ -15,16 +15,20 @@ systemd-nspawn / `importctl` 管理页。
   USB MSD 用。
 - 检查主机是否有 `systemd-nspawn` 和 `importctl`。
 - 管理页分容器和镜像两栏。容器：创建/启动/停止/终端（独立弹窗）；镜像：拉取/删除。
-  规格写在扩展 DATA 目录，不占用 4 KiB 设置。沙箱写不了 `/etc/systemd/nspawn`，
-  页面会返回 `nspawn_applied` 说明这些 drop-in 是否真正生效。
+  规格写在扩展 DATA 目录，不占用 4 KiB 设置。网络和挂载配置通过
+  `/etc/systemd/nspawn` 生效。保留 OCI 镜像的启动命令和环境变量，也可指定
+  启动命令；分层镜像共用只读层，每个容器有独立的可写层。
 - 用 `machinectl` 列出、启动、停止机器。
 - 用 `importctl pull-oci` 拉取 OCI 镜像（需要主机 `systemd-container` 和
   `libarchive`）。
 - 管理页里的容器终端调用宿主 UI 打包的 xterm.js
   （`OneKVMPluginUI.v1.xterm.load()`），经 session WebSocket
-  `/api/plugins/container/term` 接到 `machinectl shell`。
+  `/api/plugins/container/term` 进入运行中容器的命名空间和根目录，
+  不能获取进程时回退到 `machinectl shell`。
 
-扩展进程在沙箱里。容器运行时仍是主机的 `systemd-container`，本包不内嵌
+扩展需要宿主的 `container-admin` 权限：以 root 运行于沙箱，只额外开放容器
+镜像和 nspawn 配置目录写入。端口转发也适用于没有 DHCP 客户端的 OCI 应用。
+容器运行时仍是主机的 `systemd-container`，本包不内嵌
 `nspawn`。
 
 ## 内核模块 IPK

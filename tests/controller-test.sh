@@ -7,6 +7,9 @@ trap 'rm -rf "$build"' EXIT INT TERM
 
 c++ -std=c++20 -Wall -Wextra -Wpedantic -o "$build/onekvm-container" \
   "$root/src/main.cpp" "$root/src/term.cpp"
+c++ -std=c++20 -Wall -Wextra -Wpedantic -o "$build/runtime-test" \
+  "$root/tests/runtime-test.cpp" "$root/src/term.cpp"
+"$build/runtime-test"
 
 printf '%s' '{"event":"enable","extension_id":"container","enabled":true}' |
   "$build/onekvm-container" --controller | grep -q '"type":"ensure"'
@@ -91,11 +94,14 @@ listed=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"lis
 printf '%s' "$listed" | grep -q '"name":"web"'
 printf '%s' "$listed" | grep -q '"network":"host"'
 
-updated=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"update","request":{"name":"web","image":"docker.io/library/alpine:latest","network":"port-forward","ports":"8080:80","mounts":[{"source":"/tmp/data","target":"/data","read_only":true}],"pull":false}}' |
+updated=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"update","request":{"name":"web","image":"docker.io/library/alpine:latest","command":"sleep infinity","network":"port-forward","ports":"8080:80","mounts":[{"source":"/tmp/data","target":"/data","read_only":true}],"pull":false}}' |
   "$build/onekvm-container" --controller)
 printf '%s' "$updated" | grep -q '"ok":true'
 grep -q 'port-forward' "$data/machines/web.json"
 grep -q '8080:80' "$data/nspawn/web.nspawn" || grep -q 'Port=' "$data/nspawn/web.nspawn"
+grep -q '^Parameters=sleep infinity$' "$data/nspawn/web.nspawn"
+grep -q '^Parameters=$' "$data/nspawn/web.nspawn"
+awk '/^\[/{in_exec=($0=="[Exec]")} in_exec && $0=="ResolvConf=copy-uplink"{found=1} END{exit !found}' "$data/nspawn/web.nspawn"
 
 duplicate=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"create","request":{"name":"web","image":"docker.io/library/alpine:latest","network":"host","pull":false}}' |
   "$build/onekvm-container" --controller)

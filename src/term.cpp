@@ -365,9 +365,11 @@ bool SpawnShell(int master, const std::string &name) {
     close(slave);
   close(master);
   setenv("TERM", "xterm-256color", 1);
+  setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+  setenv("HOME", "/root", 1);
   if (!leader.empty())
     execl("/usr/bin/nsenter", "nsenter", "-t", leader.c_str(), "-m", "-u", "-i",
-          "-n", "-p", "/bin/sh", static_cast<char *>(nullptr));
+          "-n", "-p", "--root", "--wd=/", "--", "/bin/sh", static_cast<char *>(nullptr));
   execl(kMachineCtl, "machinectl", "shell", "--quiet", name.c_str(),
         static_cast<char *>(nullptr));
   _exit(127);
