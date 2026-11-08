@@ -23,6 +23,9 @@
       commandPlaceholder: '留空使用映像的預設命令',
       retry: '重試',
       localImage: '本機映像',
+      imageSource: '映像來源',
+      imageLocal: '本機',
+      imageRemote: '遠端',
       network: '網路',
       netHost: 'Host',
       netForward: '連接埠轉發',
@@ -65,6 +68,7 @@
       imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: '建立容器',
       usedBy: '已被容器使用',
+      imageReady: '可用',
     },
     zh: {
       title: '容器管理',
@@ -81,6 +85,9 @@
       commandPlaceholder: '留空使用镜像默认命令',
       retry: '重试',
       localImage: '本地镜像',
+      imageSource: '镜像来源',
+      imageLocal: '本地',
+      imageRemote: '远程',
       network: '网络',
       netHost: 'Host',
       netForward: '端口转发',
@@ -123,6 +130,7 @@
       imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: '创建容器',
       usedBy: '已被容器使用',
+      imageReady: '可用',
     },
     en: {
       title: 'Container manager',
@@ -139,6 +147,9 @@
       commandPlaceholder: 'Leave empty to use the image default command',
       retry: 'Retry',
       localImage: 'Local image',
+      imageSource: 'Image source',
+      imageLocal: 'Local',
+      imageRemote: 'Remote',
       network: 'Network',
       netHost: 'Host',
       netForward: 'Port forward',
@@ -181,6 +192,7 @@
       imagePlaceholder: 'docker.io/library/alpine:latest',
       createFrom: 'Create container',
       usedBy: 'Used by a container',
+      imageReady: 'Available',
     },
   })
 
@@ -212,8 +224,6 @@
     if (!Array.isArray(value)) return []
     return value.slice(0, 32).map((item) => ({
       name: typeof item?.name === 'string' ? item.name.slice(0, 64) : '',
-      type: typeof item?.type === 'string' ? item.type.slice(0, 32) : '',
-      path: typeof item?.path === 'string' ? item.path.slice(0, 256) : '',
       used_by: Number(item?.used_by) || 0,
     })).filter((item) => namePattern.test(item.name))
   }
@@ -238,7 +248,7 @@
   }
 
   function emptyDraft() {
-    return { name: '', image: '', from_image: '', network: 'host', ports: '', command: '', mounts: [], pull: true }
+    return { name: '', image: '', image_source: 'remote', from_image: '', network: 'host', ports: '', command: '', mounts: [], pull: true }
   }
 
   function emptyImageDraft() {
@@ -303,12 +313,20 @@
         { label: labels.netForward, value: 'port-forward' },
       ]
       const imageOptions = computed(() => images.value.map((item) => ({ label: item.name, value: item.name })))
+      const imageSourceOptions = [
+        { label: labels.imageLocal, value: 'local' },
+        { label: labels.imageRemote, value: 'remote' },
+      ]
+      const visibleImagePulls = computed(() => pulls.value.filter((entry) =>
+        (pullActive(entry) || entry.state === 'failed') && !images.value.some((item) => item.name === entry.name)))
       const enabled = computed(() => props.host.extension.value.enabled === true)
       const editorValid = computed(() => {
         const draft = editor.value
         const name = draft.name.trim()
         if (!namePattern.test(name) || draft.image.trim().length < 1) return false
         if (editorMode.value === 'create' && machines.value.some((item) => item.name === name)) return false
+        if (editorMode.value === 'create' && draft.image_source === 'local'
+          && !images.value.some((item) => item.name === draft.from_image)) return false
         return draft.mounts.every((mount) => {
           const source = String(mount.source || '').trim()
           const target = String(mount.target || '').trim()
@@ -427,6 +445,7 @@
       function openCreate() {
         editorMode.value = 'create'
         editor.value = emptyDraft()
+        if (images.value.length) selectImageSource('local')
         editorOpen.value = true
       }
       function openCreateFromImage(item) {
@@ -435,6 +454,7 @@
           ...emptyDraft(),
           name: item.name,
           image: item.name,
+          image_source: 'local',
           from_image: item.name,
           pull: false,
         }
@@ -446,6 +466,7 @@
         editor.value = {
           name: item.name,
           image: item.image,
+          image_source: 'remote',
           from_image: '',
           network: item.network,
           ports: item.ports,
@@ -469,6 +490,13 @@
         editor.value.pull = false
         if (!editor.value.name) editor.value.name = name
       }
+      function selectImageSource(source) {
+        editor.value.image_source = source
+        editor.value.image = ''
+        editor.value.from_image = ''
+        editor.value.pull = source === 'remote'
+        if (source === 'local' && images.value.length) selectLocalImage(images.value[0].name)
+      }
       async function commitEditor() {
         if (!editorValid.value || busy.value) return
         if (!enabled.value) {
@@ -476,7 +504,7 @@
           return
         }
         const creating = editorMode.value === 'create'
-        const local = images.value.some((item) => item.name === editor.value.image.trim())
+        const local = creating && editor.value.image_source === 'local'
         if (local) {
           editor.value.from_image = editor.value.image.trim()
           editor.value.pull = false
@@ -695,7 +723,7 @@
       }
       function pullBlock(name) {
         const pull = pullStatus(name)
-        if (!pull || pull.state === 'idle') return null
+        if (!pull || pull.state === 'idle' || pull.state === 'done') return null
         return h('div', { class: 'cm-pull' }, [
           h(NProgress, { percentage: Math.max(0, Math.min(100, Number(pull.percent) || 0)), processing: pullActive(pull), status: pullBarStatus(pull), showIndicator: true }),
           h('small', pullLabel(pull)),
@@ -759,20 +787,16 @@
                 h('header', { class: 'cm-tab-actions' }, [
                   h(NButton, { type: 'primary', disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
                 ]),
-                images.value.length === 0 && pulls.value.length === 0
+                images.value.length === 0 && visibleImagePulls.value.length === 0
                   ? h(NEmpty, { description: labels.emptyImages })
                   : null,
                 images.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
                   h('div', { class: 'cm-card-head' }, [
                     h('div', [
                       h('div', { class: 'cm-name' }, item.name),
-                      h('code', item.path || item.type || labels.localImage),
-                      h('div', { class: 'cm-meta' }, [
-                        item.type,
-                        item.used_by ? ` · ${labels.usedBy}` : '',
-                      ].filter(Boolean).join('')),
+                      pullStatus(item.name)?.image ? h('code', pullStatus(item.name).image) : null,
                     ]),
-                    h(NTag, { size: 'small', type: item.used_by ? 'success' : 'default' }, { default: () => item.type || labels.localImage }),
+                    h(NTag, { size: 'small', type: item.used_by ? 'success' : 'default' }, { default: () => item.used_by ? labels.usedBy : labels.imageReady }),
                   ]),
                   h(NSpace, { size: 'small', wrap: true }, {
                     default: () => [
@@ -782,7 +806,7 @@
                   }),
                   pullBlock(item.name),
                 ])),
-                pulls.value.filter((entry) => !images.value.some((item) => item.name === entry.name)).map((entry) => h('div', { key: `pull-${entry.name}`, class: 'cm-card' }, [
+                visibleImagePulls.value.map((entry) => h('div', { key: `pull-${entry.name}`, class: 'cm-card' }, [
                   h('div', { class: 'cm-name' }, entry.name),
                   h('code', entry.image || ''),
                   pullBlock(entry.name),
@@ -825,31 +849,36 @@
               placeholder: 'web',
               'onUpdate:value': (value) => { editor.value.name = value },
             })),
-            field(labels.image, h(NInput, {
-              value: editor.value.image,
-              maxlength: 256,
-              placeholder: labels.imagePlaceholder,
-              'onUpdate:value': (value) => {
-                editor.value.image = value
-                const local = images.value.some((item) => item.name === String(value || '').trim())
-                editor.value.from_image = local ? String(value).trim() : ''
-                if (local) editor.value.pull = false
-              },
-            })),
-            imageOptions.value.length && editorMode.value === 'create'
-              ? h('div', { class: 'cm-field' }, [
-                h('span', labels.localImage),
-                h(NSpace, { size: 'small', wrap: true }, {
-                  default: () => imageOptions.value.map((option) => h(NTag, {
-                    key: option.value,
-                    size: 'small',
-                    checkable: true,
-                    checked: editor.value.from_image === option.value,
-                    onClick: () => selectLocalImage(option.value),
-                  }, { default: () => option.label })),
+            h('div', { class: 'cm-field' }, [
+              h('div', { class: 'cm-field-head' }, [
+                h('span', labels.image),
+                editorMode.value === 'create' ? h(NSelect, {
+                  class: 'cm-image-source',
+                  size: 'small',
+                  value: editor.value.image_source,
+                  options: imageSourceOptions,
+                  'aria-label': labels.imageSource,
+                  'onUpdate:value': selectImageSource,
+                }) : null,
+              ]),
+              editorMode.value === 'create' && editor.value.image_source === 'local'
+                ? h(NSelect, {
+                  value: editor.value.from_image || null,
+                  options: imageOptions.value,
+                  filterable: true,
+                  disabled: imageOptions.value.length === 0,
+                  placeholder: imageOptions.value.length ? labels.localImage : labels.emptyImages,
+                  'aria-label': labels.localImage,
+                  'onUpdate:value': selectLocalImage,
+                })
+                : h(NInput, {
+                  value: editor.value.image,
+                  maxlength: 256,
+                  placeholder: labels.imagePlaceholder,
+                  'aria-label': labels.image,
+                  'onUpdate:value': (value) => { editor.value.image = value },
                 }),
-              ])
-              : null,
+            ]),
             field(labels.command, h(NInput, {
               value: editor.value.command,
               maxlength: 1024,
@@ -879,7 +908,7 @@
               ])),
               h(NButton, { size: 'small', dashed: true, disabled: editor.value.mounts.length >= 8, onClick: addMount }, { default: () => labels.addMount }),
             ]),
-            editorMode.value === 'create' && !editor.value.from_image
+            editorMode.value === 'create' && editor.value.image_source === 'remote'
               ? h(NCheckbox, { checked: editor.value.pull === true, 'onUpdate:checked': (value) => { editor.value.pull = value } }, { default: () => labels.pullNow })
               : null,
           ]),
@@ -954,6 +983,9 @@
       .cm-editor { display: grid; gap: 12px; }
       .cm-field { display: grid; gap: 6px; }
       .cm-field > span { font-size: 13px; font-weight: 600; }
+      .cm-field-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+      .cm-field-head > span { font-size: 13px; font-weight: 600; }
+      .cm-image-source { width: 110px; }
       .cm-mount { display: grid; gap: 6px; }
     `],
   })
