@@ -49,6 +49,20 @@
     "entrypoint": "web/page.js",
     "icon": {"source": "lucide", "name": "box"}
   },
+  "toolbox": {
+    "items": [{
+      "id": "manager",
+      "title": "Container management",
+      "i18n": {
+        "zh": {"title": "容器管理"},
+        "zh-TW": {"title": "容器管理"}
+      },
+      "icon": {"source": "lucide", "name": "box"},
+      "presentation": "window",
+      "size": {"width": 640, "height": 520},
+      "view": {"renderer": "vue", "entrypoint": "web/manager.js"}
+    }]
+  },
   "controller": {
     "runtime": "executable",
     "entrypoint": "bin/onekvm-container",

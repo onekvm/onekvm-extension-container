@@ -17,4 +17,5 @@ configure_file(manifest.json.in manifest.json @ONLY)
 
 install(TARGETS onekvm-container RUNTIME DESTINATION bin)
 install(FILES web/page.js DESTINATION web)
+install(FILES web/page.js DESTINATION web RENAME manager.js)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/manifest.json" DESTINATION .)

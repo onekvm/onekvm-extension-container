@@ -22,7 +22,9 @@ helpers and exposes a systemd-nspawn / `importctl` management page.
   mount settings are applied through `/etc/systemd/nspawn`. OCI entrypoints
   and environment are preserved; an optional start command overrides the image
   default. OCI mount stacks share immutable layers with separate writable state.
-  Terminals open in a dedicated modal.
+  Terminals open in a floating window that can be moved, resized, and maximized.
+- Toolbox window for managing existing containers: start, stop, terminal, logs,
+  edit, and remove. Create containers and manage images from the settings page.
 - Set CPU quota and memory limits when creating or editing a container. Empty
   values mean no limit; 100% is one CPU core. Changes apply when the container
   next starts. The start button is disabled while the container is running.

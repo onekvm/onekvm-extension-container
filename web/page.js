@@ -1,5 +1,6 @@
 (() => {
   const runtime = window.OneKVMPluginUI.v1
+  const inToolbox = new URL(document.currentScript.src).pathname.endsWith('/manager.js')
   const { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } = runtime.vue
   const {
     NAlert, NButton, NCheckbox, NDropdown, NEmpty, NInput, NInputNumber, NModal, NProgress, NSelect, NSpace, NSpin,
@@ -398,6 +399,159 @@
     },
   })
 
+  const ContainerTerminal = defineComponent({
+    name: 'ContainerTerminal',
+    props: { name: { type: String, required: true }, initialShell: { type: String, default: '/bin/sh' } },
+    emits: ['shell-choice', 'close'],
+    setup(props, { emit }) {
+      const termHost = ref(null)
+      const connecting = ref(false)
+      const termConnected = ref(false)
+      const termShell = ref(props.initialShell)
+      const termActiveShell = ref('')
+      const termError = ref('')
+      const termShellValid = computed(() => termShell.value.length <= 256
+        && /^\/(?:[a-zA-Z0-9_.+-]+\/)*[a-zA-Z0-9_.+-]+$/.test(termShell.value)
+        && termShell.value.split('/').every(part => part !== '.' && part !== '..'))
+      const interpreterOptions = ['/bin/sh', '/bin/bash', '/bin/ash', '/bin/dash', '/bin/zsh', '/usr/bin/fish']
+        .map(path => ({ label: path, value: path }))
+      let terminal = null
+      let fitAddon = null
+      let socket = null
+      let resizeObserver = null
+      let dataDisposable = null
+      let resizeDisposable = null
+      let terminalGeneration = 0
+      function fitTerminal() {
+        if (termHost.value?.clientWidth > 0 && termHost.value?.clientHeight > 0) fitAddon?.fit()
+      }
+      function disposeTerminal() {
+        terminalGeneration += 1
+        const previousSocket = socket
+        socket = null
+        dataDisposable?.dispose()
+        resizeDisposable?.dispose()
+        resizeObserver?.disconnect()
+        if (previousSocket && previousSocket.readyState < WebSocket.CLOSING) previousSocket.close()
+        terminal?.dispose()
+        dataDisposable = null
+        resizeDisposable = null
+        resizeObserver = null
+        terminal = null
+        fitAddon = null
+        connecting.value = false
+        termConnected.value = false
+        termActiveShell.value = ''
+      }
+      function sendResize() {
+        if (!socket || socket.readyState !== WebSocket.OPEN || !terminal) return
+        socket.send(JSON.stringify({ cols: terminal.cols, rows: terminal.rows }))
+      }
+      async function mountTerminal() {
+        const name = props.name
+        const shell = termShell.value
+        if (!name || connecting.value || !termShellValid.value) return
+        disposeTerminal()
+        const generation = terminalGeneration
+        connecting.value = true
+        termError.value = ''
+        try {
+          const { Terminal, FitAddon } = await runtime.xterm.load()
+          await nextTick()
+          if (generation !== terminalGeneration || props.name !== name) return
+          if (!termHost.value) throw new Error(labels.needXterm)
+          terminal = new Terminal({
+            cursorBlink: true,
+            fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+            fontSize: 12,
+            lineHeight: 1.4,
+            scrollback: 1000,
+            theme: { background: '#11161a', foreground: '#c5ced5', cursor: '#42d2a4', selectionBackground: '#345d55' },
+          })
+          fitAddon = new FitAddon()
+          terminal.loadAddon(fitAddon)
+          terminal.open(termHost.value)
+          fitTerminal()
+          const currentTerminal = terminal
+          const currentSocket = new WebSocket(termWebSocketURL(name, terminal.cols || 80, terminal.rows || 24, shell))
+          socket = currentSocket
+          currentSocket.binaryType = 'arraybuffer'
+          currentSocket.addEventListener('open', () => {
+            if (socket !== currentSocket) return
+            connecting.value = false
+            termConnected.value = true
+            termActiveShell.value = shell
+            emit('shell-choice', shell)
+            sendResize()
+            currentTerminal.focus()
+          })
+          currentSocket.addEventListener('message', (event) => {
+            if (socket !== currentSocket || terminal !== currentTerminal) return
+            if (typeof event.data === 'string') currentTerminal.write(event.data)
+            else currentTerminal.write(new Uint8Array(event.data))
+          })
+          currentSocket.addEventListener('error', () => {
+            if (socket !== currentSocket) return
+            termError.value = labels.termFailed
+            connecting.value = false
+            termConnected.value = false
+          })
+          currentSocket.addEventListener('close', () => {
+            if (socket !== currentSocket) return
+            socket = null
+            connecting.value = false
+            termConnected.value = false
+          })
+          dataDisposable = terminal.onData((data) => {
+            if (socket === currentSocket && currentSocket.readyState === WebSocket.OPEN)
+              currentSocket.send(new TextEncoder().encode(data))
+          })
+          resizeDisposable = terminal.onResize(() => { if (socket === currentSocket) sendResize() })
+          resizeObserver = new ResizeObserver(() => {
+            if (generation !== terminalGeneration) return
+            fitTerminal()
+            sendResize()
+          })
+          resizeObserver.observe(termHost.value)
+        } catch (reason) {
+          if (generation !== terminalGeneration) return
+          disposeTerminal()
+          termError.value = reason instanceof Error ? reason.message : labels.termFailed
+        } finally {
+          if (generation === terminalGeneration && !socket) connecting.value = false
+        }
+      }
+
+      onMounted(() => { void mountTerminal() })
+      onBeforeUnmount(disposeTerminal)
+      return () => h('div', { class: 'cm-term' }, [
+        h('div', { class: 'cm-term-controls' }, [
+          h('label', { class: 'cm-term-shell' }, [
+            h('span', labels.interpreter),
+            h(NSelect, {
+              value: termShell.value,
+              options: interpreterOptions,
+              filterable: true,
+              tag: true,
+              disabled: connecting.value,
+              status: termShellValid.value ? undefined : 'error',
+              'aria-label': labels.interpreter,
+              'onUpdate:value': value => { termShell.value = String(value || '') },
+            }),
+          ]),
+          h(NSpace, { class: 'cm-term-actions', align: 'center', size: 'small' }, { default: () => [
+            h(NTag, { size: 'small', type: termConnected.value ? 'success' : 'default' }, { default: () => connecting.value ? labels.termConnecting : termConnected.value ? labels.termConnected : labels.termDisconnected }),
+            h(NButton, { type: 'primary', loading: connecting.value, disabled: !termShellValid.value, onClick: () => mountTerminal() }, { default: () => termConnected.value ? labels.termReconnect : labels.termConnect }),
+          ] }),
+        ]),
+        h('small', { class: 'cm-term-hint' }, termConnected.value && termShell.value !== termActiveShell.value ? labels.interpreterChanged : labels.interpreterHint),
+        termError.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => termError.value }) : null,
+        h('div', { class: 'cm-term-host', ref: termHost }),
+        h('footer', { class: 'cm-term-footer' }, [h(NButton, { onClick: () => emit('close') }, { default: () => labels.disconnect })]),
+      ])
+    },
+  })
+
   const Page = defineComponent({
     name: 'ContainerManagerPage',
     props: { host: { type: Object, required: true } },
@@ -406,7 +560,7 @@
       const machines = ref([])
       const images = ref([])
       const machinesLoading = ref(true)
-      const imagesLoading = ref(true)
+      const imagesLoading = ref(!inToolbox)
       const busy = ref('')
       const error = ref('')
       const pulls = ref([])
@@ -415,19 +569,8 @@
       const editor = ref(emptyDraft())
       const imageEditorOpen = ref(false)
       const imageEditor = ref(emptyImageDraft())
-      const termOpen = ref(false)
-      const termHost = ref(null)
       const termName = ref('')
-      const connecting = ref(false)
-      const termConnected = ref(false)
-      const termShell = ref('/bin/sh')
-      const termActiveShell = ref('')
-      const termError = ref('')
-      const termShellValid = computed(() => termShell.value.length <= 256
-        && /^\/(?:[a-zA-Z0-9_.+-]+\/)*[a-zA-Z0-9_.+-]+$/.test(termShell.value)
-        && termShell.value.split('/').every(part => part !== '.' && part !== '..'))
-      const interpreterOptions = ['/bin/sh', '/bin/bash', '/bin/ash', '/bin/dash', '/bin/zsh', '/usr/bin/fish']
-        .map(path => ({ label: path, value: path }))
+      const termWindow = ref(null)
       const selectedShells = new Map()
       const logsName = ref('')
       const activeMenu = ref('')
@@ -476,46 +619,12 @@
         return derivedImageName.value.length > 0
       })
 
-      let terminal = null
-      let fitAddon = null
-      let socket = null
-      let resizeObserver = null
-      let dataDisposable = null
-      let resizeDisposable = null
       let pullTimer = null
       let listTimer = null
       let machinesRequest = null
       let imagesRequest = null
-      let terminalGeneration = 0
 
-      function disposeTerminal() {
-        terminalGeneration += 1
-        const previousSocket = socket
-        socket = null
-        dataDisposable?.dispose()
-        resizeDisposable?.dispose()
-        resizeObserver?.disconnect()
-        if (previousSocket && previousSocket.readyState < WebSocket.CLOSING) previousSocket.close()
-        terminal?.dispose()
-        dataDisposable = null
-        resizeDisposable = null
-        resizeObserver = null
-        terminal = null
-        fitAddon = null
-        connecting.value = false
-        termConnected.value = false
-        termActiveShell.value = ''
-      }
-      function closeTerminal() {
-        disposeTerminal()
-        termName.value = ''
-        termOpen.value = false
-        termError.value = ''
-      }
-      function sendResize() {
-        if (!socket || socket.readyState !== WebSocket.OPEN || !terminal) return
-        socket.send(JSON.stringify({ cols: terminal.cols, rows: terminal.rows }))
-      }
+      function closeTerminal() { termName.value = '' }
       function pullActive(value) {
         return value && (value.state === 'running' || value.state === 'queued')
       }
@@ -572,6 +681,7 @@
         return machinesRequest
       }
       async function refreshImages(showLoading = false) {
+        if (inToolbox) return
         if (showLoading) imagesLoading.value = true
         if (imagesRequest) return imagesRequest
         imagesRequest = (async () => {
@@ -603,12 +713,14 @@
       }
 
       function openCreate() {
+        if (inToolbox) return
         editorMode.value = 'create'
         editor.value = emptyDraft()
         if (images.value.length) selectImageSource('local')
         editorOpen.value = true
       }
       function openCreateFromImage(item) {
+        if (inToolbox) return
         editorMode.value = 'create'
         editor.value = {
           ...emptyDraft(),
@@ -639,6 +751,7 @@
         editorOpen.value = true
       }
       function openPullImage() {
+        if (inToolbox) return
         imageEditor.value = emptyImageDraft()
         imageEditorOpen.value = true
       }
@@ -666,6 +779,7 @@
           return
         }
         const creating = editorMode.value === 'create'
+        if (inToolbox && creating) return
         const local = creating && editor.value.image_source === 'local'
         if (local) {
           editor.value.from_image = editor.value.image.trim()
@@ -697,6 +811,7 @@
         }
       }
       async function commitImagePull() {
+        if (inToolbox) return
         if (!imageEditorValid.value || busy.value) return
         if (!enabled.value) {
           error.value = labels.needEnabled
@@ -806,94 +921,17 @@
       }
       function openTerminal(item) {
         const name = item.name.trim()
-        if (!namePattern.test(name) || connecting.value) return
+        if (!namePattern.test(name)) return
         if (!enabled.value) {
           error.value = labels.needEnabled
           return
         }
-        if (!runtime.xterm || typeof runtime.xterm.load !== 'function') {
+        if (!runtime.toolbox?.Window || !runtime.xterm || typeof runtime.xterm.load !== 'function') {
           error.value = labels.needXterm
           return
         }
-        disposeTerminal()
         termName.value = name
-        termShell.value = selectedShells.get(name) || '/bin/sh'
-        termError.value = ''
-        termOpen.value = true
-      }
-      async function mountTerminal() {
-        const name = termName.value
-        const shell = termShell.value
-        if (!name || !termOpen.value || connecting.value || !termShellValid.value) return
-        disposeTerminal()
-        const generation = terminalGeneration
-        connecting.value = true
-        termError.value = ''
-        try {
-          const { Terminal, FitAddon } = await runtime.xterm.load()
-          await nextTick()
-          if (generation !== terminalGeneration || !termOpen.value || termName.value !== name) return
-          if (!termHost.value) throw new Error(labels.needXterm)
-          terminal = new Terminal({
-            cursorBlink: true,
-            fontFamily: 'ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-            fontSize: 12,
-            lineHeight: 1.4,
-            scrollback: 1000,
-            theme: { background: '#11161a', foreground: '#c5ced5', cursor: '#42d2a4', selectionBackground: '#345d55' },
-          })
-          fitAddon = new FitAddon()
-          terminal.loadAddon(fitAddon)
-          terminal.open(termHost.value)
-          fitAddon.fit()
-          const currentTerminal = terminal
-          const currentSocket = new WebSocket(termWebSocketURL(name, terminal.cols || 80, terminal.rows || 24, shell))
-          socket = currentSocket
-          currentSocket.binaryType = 'arraybuffer'
-          currentSocket.addEventListener('open', () => {
-            if (socket !== currentSocket) return
-            connecting.value = false
-            termConnected.value = true
-            termActiveShell.value = shell
-            selectedShells.set(name, shell)
-            sendResize()
-            currentTerminal.focus()
-          })
-          currentSocket.addEventListener('message', (event) => {
-            if (socket !== currentSocket || terminal !== currentTerminal) return
-            if (typeof event.data === 'string') currentTerminal.write(event.data)
-            else currentTerminal.write(new Uint8Array(event.data))
-          })
-          currentSocket.addEventListener('error', () => {
-            if (socket !== currentSocket) return
-            termError.value = labels.termFailed
-            connecting.value = false
-            termConnected.value = false
-          })
-          currentSocket.addEventListener('close', () => {
-            if (socket !== currentSocket) return
-            socket = null
-            connecting.value = false
-            termConnected.value = false
-          })
-          dataDisposable = terminal.onData((data) => {
-            if (socket === currentSocket && currentSocket.readyState === WebSocket.OPEN)
-              currentSocket.send(new TextEncoder().encode(data))
-          })
-          resizeDisposable = terminal.onResize(() => { if (socket === currentSocket) sendResize() })
-          resizeObserver = new ResizeObserver(() => {
-            if (generation !== terminalGeneration) return
-            fitAddon?.fit()
-            sendResize()
-          })
-          resizeObserver.observe(termHost.value)
-        } catch (reason) {
-          if (generation !== terminalGeneration) return
-          disposeTerminal()
-          termError.value = reason instanceof Error ? reason.message : labels.termFailed
-        } finally {
-          if (generation === terminalGeneration && !socket) connecting.value = false
-        }
+        void nextTick(() => termWindow.value?.focus())
       }
 
       onMounted(() => {
@@ -958,7 +996,7 @@
           { key: 'start', label: labels.start, disabled: blocked || item.state === 'running' || !item.image_present || pullActive(pullStatus(item.name)) },
           { key: 'stop', label: labels.stop, disabled: blocked || item.state !== 'running' },
           { key: 'runtime-divider', type: 'divider' },
-          { key: 'connect', label: labels.connect, disabled: blocked || item.state !== 'running' || connecting.value },
+          { key: 'connect', label: labels.connect, disabled: blocked || item.state !== 'running' },
           { key: 'logs', label: labels.logs, disabled: !enabled.value },
           { key: 'edit', label: labels.edit, disabled: blocked },
           { key: 'delete-divider', type: 'divider' },
@@ -970,7 +1008,7 @@
           else if (key === 'logs') logsName.value = item.name
           else if (key === 'edit') openEdit(item)
           else if (key === 'remove') confirmRemove(item)
-        }, ['start', 'stop', 'remove', 'update'].some(key => busy.value === `${key}-${item.name}`) || (connecting.value && termName.value === item.name))
+        }, ['start', 'stop', 'remove', 'update'].some(key => busy.value === `${key}-${item.name}`))
       }
       function imageActions(item) {
         const blocked = !!busy.value || !enabled.value
@@ -984,49 +1022,53 @@
         }, busy.value === `remove_image-${item.name}`)
       }
 
-      return () => h('section', { class: 'cm-page' }, [
+      function containerList() {
+        return listPanel(machinesLoading.value, [
+          machines.value.length === 0 && !machinesLoading.value
+            ? h(NEmpty, { description: labels.empty }, {
+              extra: () => inToolbox ? null : h(NButton, { size: 'small', type: 'primary', disabled: imagesLoading.value || !enabled.value, onClick: openCreate }, { default: () => labels.create }),
+            })
+            : machines.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
+              h('div', { class: 'cm-card-head' }, [
+                h('div', { class: 'cm-card-summary' }, [
+                  h('div', { class: 'cm-card-title' }, [
+                    h('div', { class: 'cm-name' }, item.name),
+                    h(NTag, { size: 'small', type: stateType(item) }, { default: () => stateLabel(item) }),
+                  ]),
+                  h('code', item.image || labels.imagePlaceholder),
+                  h('div', { class: 'cm-meta' }, [
+                    item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
+                    item.mounts.length ? ` · ${item.mounts.length} ${labels.mounts}` : '',
+                    item.cpu_quota ? ` · CPU ${item.cpu_quota}%` : '',
+                    item.memory_mb ? ` · ${item.memory_mb} MiB` : '',
+                  ].join('')),
+                ]),
+                containerActions(item),
+              ]),
+              pullBlock(item.name),
+            ])),
+        ])
+      }
+
+      return () => h('section', { class: ['cm-page', { 'cm-tool': inToolbox }] }, [
         h('header', { class: 'cm-header' }, [
-          h('h2', labels.title),
+          inToolbox ? null : h('h2', labels.title),
           h(NSpace, { size: 'small' }, {
             default: () => [
               h(NButton, { size: 'small', loading: machinesLoading.value || imagesLoading.value, onClick: () => refreshAll() }, { default: () => labels.refresh }),
-              tab.value === 'containers'
+              !inToolbox && tab.value === 'containers'
                 ? h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || machinesLoading.value || imagesLoading.value || !enabled.value }, { default: () => labels.create })
                 : null,
             ],
           }),
         ]),
         error.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => error.value }) : null,
-        h(NTabs, { value: tab.value, type: 'line', 'onUpdate:value': (value) => { activeMenu.value = ''; tab.value = value } }, {
+        inToolbox ? containerList() : h(NTabs, { value: tab.value, type: 'line', 'onUpdate:value': (value) => { activeMenu.value = ''; tab.value = value } }, {
           default: () => [
             h(NTabPane, { name: 'containers', tab: labels.listTitle }, {
-              default: () => listPanel(machinesLoading.value, [
-                machines.value.length === 0 && !machinesLoading.value
-                  ? h(NEmpty, { description: labels.empty }, {
-                    extra: () => h(NButton, { size: 'small', type: 'primary', disabled: imagesLoading.value || !enabled.value, onClick: openCreate }, { default: () => labels.create }),
-                  })
-                  : machines.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
-                    h('div', { class: 'cm-card-head' }, [
-                      h('div', { class: 'cm-card-summary' }, [
-                        h('div', { class: 'cm-card-title' }, [
-                          h('div', { class: 'cm-name' }, item.name),
-                          h(NTag, { size: 'small', type: stateType(item) }, { default: () => stateLabel(item) }),
-                        ]),
-                        h('code', item.image || labels.imagePlaceholder),
-                        h('div', { class: 'cm-meta' }, [
-                          item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
-                          item.mounts.length ? ` · ${item.mounts.length} ${labels.mounts}` : '',
-                          item.cpu_quota ? ` · CPU ${item.cpu_quota}%` : '',
-                          item.memory_mb ? ` · ${item.memory_mb} MiB` : '',
-                        ].join('')),
-                      ]),
-                      containerActions(item),
-                    ]),
-                    pullBlock(item.name),
-                  ])),
-              ]),
+              default: containerList,
             }),
-            h(NTabPane, { name: 'images', tab: labels.imagesTitle }, {
+            !inToolbox ? h(NTabPane, { name: 'images', tab: labels.imagesTitle }, {
               default: () => listPanel(imagesLoading.value, [
                 h('header', { class: 'cm-tab-actions' }, [
                   h(NButton, { type: 'primary', disabled: !enabled.value, onClick: openPullImage }, { default: () => labels.pullImage }),
@@ -1063,7 +1105,7 @@
                   pullBlock(entry.name),
                 ])),
               ]),
-            }),
+            }) : null,
           ],
         }),
         h(NModal, {
@@ -1076,44 +1118,28 @@
           default: () => logsName.value ? h(ContainerLogs, { key: logsName.value, host: props.host, name: logsName.value }) : null,
           footer: () => h(NButton, { onClick: () => { logsName.value = '' } }, { default: () => labels.close }),
         }),
-        h(NModal, {
-          show: termOpen.value,
-          'onUpdate:show': (value) => { if (!value) closeTerminal() },
-          preset: 'card',
+        runtime.toolbox?.Window ? h(runtime.toolbox.Window, {
+          ref: termWindow,
+          host: props.host,
+          open: !!termName.value,
           title: `${labels.termTitle}${termName.value ? ` · ${termName.value}` : ''}`,
-          style: { width: 'min(920px, 94vw)' },
-          bordered: false,
-          maskClosable: true,
-          onAfterEnter: () => { void mountTerminal() },
+          width: 860,
+          height: 540,
+          modal: false,
+          contentLayout: 'edge-to-edge',
+          onClose: closeTerminal,
         }, {
-          default: () => h('div', { class: 'cm-term' }, [
-            h('div', { class: 'cm-term-controls' }, [
-              h('label', { class: 'cm-term-shell' }, [
-                h('span', labels.interpreter),
-                h(NSelect, {
-                  value: termShell.value,
-                  options: interpreterOptions,
-                  filterable: true,
-                  tag: true,
-                  disabled: connecting.value,
-                  status: termShellValid.value ? undefined : 'error',
-                  'aria-label': labels.interpreter,
-                  'onUpdate:value': value => { termShell.value = String(value || '') },
-                }),
-              ]),
-              h(NSpace, { class: 'cm-term-actions', align: 'center', size: 'small' }, { default: () => [
-                h(NTag, { size: 'small', type: termConnected.value ? 'success' : 'default' }, { default: () => connecting.value ? labels.termConnecting : termConnected.value ? labels.termConnected : labels.termDisconnected }),
-                h(NButton, { type: 'primary', loading: connecting.value, disabled: !termShellValid.value, onClick: () => mountTerminal() }, { default: () => termConnected.value ? labels.termReconnect : labels.termConnect }),
-              ] }),
-            ]),
-            h('small', { class: 'cm-term-hint' }, termConnected.value && termShell.value !== termActiveShell.value ? labels.interpreterChanged : labels.interpreterHint),
-            termError.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => termError.value }) : null,
-            h('div', { class: 'cm-term-host', ref: termHost }),
-          ]),
-          footer: () => h(NSpace, { justify: 'end' }, { default: () => h(NButton, { onClick: closeTerminal }, { default: () => labels.disconnect }) }),
-        }),
+          default: () => termName.value ? h(ContainerTerminal, {
+            key: termName.value,
+            name: termName.value,
+            initialShell: selectedShells.get(termName.value) || '/bin/sh',
+            onShellChoice: shell => { selectedShells.set(termName.value, shell) },
+            onClose: closeTerminal,
+          }) : null,
+        }) : null,
+
         h(NModal, {
-          show: editorOpen.value,
+          show: editorOpen.value && (!inToolbox || editorMode.value === 'edit'),
           'onUpdate:show': (value) => { editorOpen.value = value },
           preset: 'card',
           title: editorMode.value === 'create' ? labels.create : labels.edit,
@@ -1216,7 +1242,7 @@
           }),
         }),
         h(NModal, {
-          show: imageEditorOpen.value,
+          show: !inToolbox && imageEditorOpen.value,
           'onUpdate:show': (value) => { imageEditorOpen.value = value },
           preset: 'card',
           title: labels.pullImage,
@@ -1252,7 +1278,7 @@
     },
   })
 
-  runtime.register('container', {
+  const definition = {
     apiVersion: 1,
     component: Page,
     styles: [`
@@ -1273,9 +1299,11 @@
       .cm-meta { margin-top: 4px; font-size: 12px; color: var(--n-text-color-3, #888); }
       .cm-pull { display: grid; gap: 4px; }
       .cm-pull small { color: var(--n-text-color-3, #888); overflow-wrap: anywhere; }
-      .cm-term-host { height: min(50vh, 420px); padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
+      .cm-term-host { flex: 1; min-height: 80px; padding: 8px; border: 1px solid #30363d; border-radius: 6px; background: #11161a; overflow: hidden; }
       .cm-term-host .xterm { height: 100%; }
-      .cm-term { display: grid; gap: 10px; }
+      .cm-term { display: flex; flex-direction: column; box-sizing: border-box; height: 100%; min-height: 0; padding: 12px; gap: 10px; }
+      .cm-term-footer { display: flex; justify-content: flex-end; }
+      .cm-tool .cm-header { justify-content: flex-end; }
       .cm-term-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
       .cm-term-shell { display: grid; gap: 6px; width: min(100%, 240px); }
       .cm-term-shell > span { font-size: 13px; font-weight: 600; }
@@ -1294,5 +1322,7 @@
       .cm-log-toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
       .cm-log-body { box-sizing: border-box; height: min(60vh, 480px); min-height: 120px; margin: 0; padding: 12px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--n-color, #11161a); border: 1px solid var(--n-border-color, #444); border-radius: 6px; font-size: 12px; line-height: 1.6; }
     `],
-  })
+  }
+  if (inToolbox) runtime.toolbox.register('container', 'manager', definition)
+  else runtime.register('container', definition)
 })()
