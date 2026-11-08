@@ -2,8 +2,8 @@
   const runtime = window.OneKVMPluginUI.v1
   const { computed, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } = runtime.vue
   const {
-    NAlert, NButton, NCheckbox, NEmpty, NInput, NInputNumber, NModal, NProgress, NSelect, NSpace, NSpin,
-    NTabPane, NTabs, NTag, useDialog, useMessage,
+    NAlert, NButton, NCheckbox, NDropdown, NEmpty, NInput, NInputNumber, NModal, NProgress, NSelect, NSpace, NSpin,
+    NTabPane, NTabs, NTag, NText, useDialog, useMessage,
   } = runtime.naive
   const namePattern = /^[a-z0-9][a-z0-9_-]{0,63}$/
   const pathPattern = /^\/(?!.*\.\.)[^\s\\"]{1,255}$/
@@ -15,6 +15,7 @@
       create: '建立容器',
       pullImage: '拉取映像',
       edit: '編輯',
+      actions: '操作',
       name: '名稱',
       nameOptional: '本機名稱（可選）',
       nameHint: '留空則使用映像倉庫名。',
@@ -86,6 +87,7 @@
       create: '创建容器',
       pullImage: '拉取镜像',
       edit: '编辑',
+      actions: '操作',
       name: '名称',
       nameOptional: '本地名称（可选）',
       nameHint: '留空则使用镜像仓库名。',
@@ -157,6 +159,7 @@
       create: 'Create container',
       pullImage: 'Pull image',
       edit: 'Edit',
+      actions: 'Actions',
       name: 'Name',
       nameOptional: 'Local name (optional)',
       nameHint: 'Leave empty to use the image repository name.',
@@ -389,6 +392,7 @@
       const termName = ref('')
       const connecting = ref(false)
       const logsName = ref('')
+      const activeMenu = ref('')
       const message = useMessage()
       let dialog = null
       try {
@@ -823,7 +827,7 @@
         }, 3000)
       })
       watch(enabled, (value) => {
-        if (!value) { closeTerminal(); logsName.value = '' }
+        if (!value) { closeTerminal(); logsName.value = ''; activeMenu.value = '' }
         else void refreshAll()
       })
       onBeforeUnmount(() => {
@@ -846,6 +850,62 @@
           h('small', pullLabel(pull)),
         ])
       }
+      function actionMenu(id, name, options, select, loading) {
+        return h(NDropdown, {
+          trigger: 'click',
+          placement: 'bottom-end',
+          show: activeMenu.value === id,
+          options,
+          'onUpdate:show': value => { if (value) activeMenu.value = id; else if (activeMenu.value === id) activeMenu.value = '' },
+          onSelect: key => {
+            const option = options.find(item => item.key === key)
+            if (!option || option.disabled) return
+            activeMenu.value = ''
+            select(key)
+          },
+        }, {
+          default: () => h(NButton, {
+            class: 'cm-actions-button',
+            size: 'small',
+            loading,
+            disabled: !enabled.value,
+            'aria-label': `${labels.actions} · ${name}`,
+            'aria-haspopup': 'menu',
+            'aria-expanded': activeMenu.value === id,
+          }, { default: () => h('span', { class: 'cm-menu-label' }, [labels.actions, h(runtime.icons.ChevronDown, { size: 12, 'aria-hidden': true })]) }),
+        })
+      }
+      function containerActions(item) {
+        const blocked = !!busy.value || !enabled.value
+        const options = [
+          { key: 'start', label: labels.start, disabled: blocked || item.state === 'running' || !item.image_present || pullActive(pullStatus(item.name)) },
+          { key: 'stop', label: labels.stop, disabled: blocked || item.state !== 'running' },
+          { key: 'runtime-divider', type: 'divider' },
+          { key: 'connect', label: labels.connect, disabled: blocked || item.state !== 'running' || connecting.value },
+          { key: 'logs', label: labels.logs, disabled: !enabled.value },
+          { key: 'edit', label: labels.edit, disabled: blocked },
+          { key: 'delete-divider', type: 'divider' },
+          { key: 'remove', label: () => h(NText, { type: 'error' }, { default: () => labels.remove }), disabled: blocked },
+        ]
+        return actionMenu(`container-${item.name}`, item.name, options, key => {
+          if (key === 'start' || key === 'stop') void invoke(key, item)
+          else if (key === 'connect') openTerminal(item)
+          else if (key === 'logs') logsName.value = item.name
+          else if (key === 'edit') openEdit(item)
+          else if (key === 'remove') confirmRemove(item)
+        }, ['start', 'stop', 'remove', 'update'].some(key => busy.value === `${key}-${item.name}`) || (connecting.value && termName.value === item.name))
+      }
+      function imageActions(item) {
+        const blocked = !!busy.value || !enabled.value
+        return actionMenu(`image-${item.name}`, item.name, [
+          { key: 'create', label: labels.createFrom, disabled: blocked || machines.value.length >= 16 || machinesLoading.value },
+          { key: 'delete-divider', type: 'divider' },
+          { key: 'remove', label: () => h(NText, { type: 'error' }, { default: () => labels.remove }), disabled: blocked },
+        ], key => {
+          if (key === 'create') openCreateFromImage(item)
+          else if (key === 'remove') confirmRemoveImage(item)
+        }, busy.value === `remove_image-${item.name}`)
+      }
 
       return () => h('section', { class: 'cm-page' }, [
         h('header', { class: 'cm-header' }, [
@@ -860,7 +920,7 @@
           }),
         ]),
         error.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => error.value }) : null,
-        h(NTabs, { value: tab.value, type: 'line', 'onUpdate:value': (value) => { tab.value = value } }, {
+        h(NTabs, { value: tab.value, type: 'line', 'onUpdate:value': (value) => { activeMenu.value = ''; tab.value = value } }, {
           default: () => [
             h(NTabPane, { name: 'containers', tab: labels.listTitle }, {
               default: () => listPanel(machinesLoading.value, [
@@ -870,8 +930,11 @@
                   })
                   : machines.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
                     h('div', { class: 'cm-card-head' }, [
-                      h('div', [
-                        h('div', { class: 'cm-name' }, item.name),
+                      h('div', { class: 'cm-card-summary' }, [
+                        h('div', { class: 'cm-card-title' }, [
+                          h('div', { class: 'cm-name' }, item.name),
+                          h(NTag, { size: 'small', type: stateType(item) }, { default: () => stateLabel(item) }),
+                        ]),
                         h('code', item.image || labels.imagePlaceholder),
                         h('div', { class: 'cm-meta' }, [
                           item.network === 'port-forward' ? `${labels.netForward}${item.ports ? ` ${item.ports}` : ''}` : labels.netHost,
@@ -880,24 +943,8 @@
                           item.memory_mb ? ` · ${item.memory_mb} MiB` : '',
                         ].join('')),
                       ]),
-                      h(NTag, { size: 'small', type: stateType(item) }, { default: () => stateLabel(item) }),
+                      containerActions(item),
                     ]),
-                    h(NSpace, { size: 'small', wrap: true }, {
-                      default: () => [
-                        h(NButton, { size: 'small', disabled: item.state === 'running' || !item.image_present || !!busy.value || !enabled.value || pullActive(pullStatus(item.name)), onClick: () => invoke('start', item), loading: busy.value === `start-${item.name}` }, { default: () => labels.start }),
-                        h(NButton, { size: 'small', disabled: item.state !== 'running' || !!busy.value || !enabled.value, onClick: () => invoke('stop', item), loading: busy.value === `stop-${item.name}` }, { default: () => labels.stop }),
-                        h(NButton, {
-                          size: 'small',
-                          type: termOpen.value && termName.value === item.name ? 'primary' : 'default',
-                          disabled: item.state !== 'running',
-                          loading: connecting.value && termName.value === item.name,
-                          onClick: () => openTerminal(item),
-                        }, { default: () => labels.connect }),
-                        h(NButton, { size: 'small', disabled: !enabled.value, onClick: () => { logsName.value = item.name } }, { default: () => labels.logs }),
-                        h(NButton, { size: 'small', disabled: !!busy.value || !enabled.value, onClick: () => openEdit(item) }, { default: () => labels.edit }),
-                        h(NButton, { size: 'small', type: 'error', ghost: true, loading: busy.value === `remove-${item.name}`, onClick: () => confirmRemove(item) }, { default: () => labels.remove }),
-                      ],
-                    }),
                     pullBlock(item.name),
                   ])),
               ]),
@@ -912,30 +959,31 @@
                   : null,
                 images.value.map((item) => h('div', { key: item.name, class: 'cm-card' }, [
                   h('div', { class: 'cm-card-head' }, [
-                    h('div', [
-                      h('div', { class: 'cm-name' }, item.name),
+                    h('div', { class: 'cm-card-summary' }, [
+                      h('div', { class: 'cm-card-title' }, [
+                        h('div', { class: 'cm-name' }, item.name),
+                        h(NTag, { size: 'small', type: item.used_by ? 'success' : 'default' }, { default: () => item.used_by ? labels.usedBy : labels.imageReady }),
+                      ]),
                       pullStatus(item.name)?.image ? h('code', pullStatus(item.name).image) : null,
                     ]),
-                    h(NTag, { size: 'small', type: item.used_by ? 'success' : 'default' }, { default: () => item.used_by ? labels.usedBy : labels.imageReady }),
+                    imageActions(item),
                   ]),
-                  h(NSpace, { size: 'small', wrap: true }, {
-                    default: () => [
-                      h(NButton, { size: 'small', onClick: () => openCreateFromImage(item), disabled: machines.value.length >= 16 || machinesLoading.value || !enabled.value }, { default: () => labels.createFrom }),
-                      h(NButton, { size: 'small', type: 'error', ghost: true, loading: busy.value === `remove_image-${item.name}`, onClick: () => confirmRemoveImage(item) }, { default: () => labels.remove }),
-                    ],
-                  }),
                   pullBlock(item.name),
                 ])),
                 visibleImagePulls.value.map((entry) => h('div', { key: `pull-${entry.name}`, class: 'cm-card' }, [
-                  h('div', { class: 'cm-name' }, entry.name),
-                  h('code', entry.image || ''),
+                  h('div', { class: 'cm-card-head' }, [
+                    h('div', { class: 'cm-card-summary' }, [
+                      h('div', { class: 'cm-name' }, entry.name),
+                      h('code', entry.image || ''),
+                    ]),
+                    entry.state === 'failed'
+                      ? h(NButton, { size: 'small', disabled: !!busy.value || !enabled.value, onClick: () => {
+                        imageEditor.value = { name: entry.name, image: entry.image }
+                        imageEditorOpen.value = true
+                      } }, { default: () => labels.retry })
+                      : null,
+                  ]),
                   pullBlock(entry.name),
-                  entry.state === 'failed'
-                    ? h(NButton, { size: 'small', onClick: () => {
-                      imageEditor.value = { name: entry.name, image: entry.image }
-                      imageEditorOpen.value = true
-                    } }, { default: () => labels.retry })
-                    : null,
                 ])),
               ]),
             }),
@@ -1116,7 +1164,11 @@
       .cm-tab-actions { display: flex; justify-content: flex-end; }
       .cm-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--n-border-color, #444); border-radius: 8px; }
       .cm-card-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
-      .cm-name { font-weight: 650; }
+      .cm-card-summary { flex: 1; min-width: 0; }
+      .cm-card-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+      .cm-actions-button { flex-shrink: 0; }
+      .cm-menu-label { display: inline-flex; align-items: center; gap: 6px; }
+      .cm-name { font-weight: 650; overflow-wrap: anywhere; }
       .cm-card code { display: block; margin-top: 4px; font-size: 12px; overflow-wrap: anywhere; }
       .cm-meta { margin-top: 4px; font-size: 12px; color: var(--n-text-color-3, #888); }
       .cm-pull { display: grid; gap: 4px; }
