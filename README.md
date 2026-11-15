@@ -35,7 +35,8 @@ helpers and exposes a systemd-nspawn / `importctl` management page.
   values mean no limit; 100% is one CPU core. Changes apply when the container
   next starts. The start button is disabled while the container is running.
 - Container logs show the latest 200 lines of startup and runtime output,
-  with manual or automatic refresh. Logs remain available after stopping.
+  then follow new lines while automatic refresh is on. Logs remain available
+  after stopping.
 - Lists, starts, and stops machines via `machinectl`.
 - Pulls OCI images with `importctl pull-oci` (needs host `systemd-container`
   and `libarchive`).
@@ -48,6 +49,16 @@ helpers and exposes a systemd-nspawn / `importctl` management page.
   path of another interpreter installed in the container. Reconnect to apply
   the selection; this closes the current terminal connection. Missing
   interpreters are not replaced, and disconnecting does not stop the container.
+- The same service streams server-sent events on `events.sock`, proxied at
+  `/api/plugins/container/events`: `list`, `images` and `pulls` carry the
+  bodies of the methods of the same name (`progress` for pulls, without
+  `transfers`). Each connection starts with all three; afterwards an event is
+  sent only when its body changes. Changes are detected with inotify on
+  machined's `/run/systemd/machines`, `/var/lib/machines` and the extension's
+  `machines` and `pulls` data directories, so the page does not poll.
+  `/api/plugins/container/events/logs?name=NAME` sends the latest 200 journal
+  lines of a saved container, then each new line, and ends with an `end` event
+  if the journal cannot be followed.
 
 The extension requires the host's `container-admin` permission: its sandbox runs
 as root with writable container image and nspawn settings directories. Port

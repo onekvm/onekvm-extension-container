@@ -364,6 +364,21 @@
     return namePattern.test(name) ? name : ''
   }
 
+  const logLimit = 64 * 1024
+  function trimLog(text) {
+    if (text.length <= logLimit) return text
+    const newline = text.indexOf('\n', text.length - logLimit)
+    return text.slice(newline < 0 ? text.length - logLimit : newline + 1)
+  }
+  function eventsURL(path = '', name = '') {
+    const url = new URL(`/api/plugins/container/events${path}`, window.location.origin)
+    if (name) url.searchParams.set('name', name)
+    return url.toString()
+  }
+  function eventJSON(event) {
+    try { return JSON.parse(event.data) } catch (_) { return null }
+  }
+
   function termWebSocketURL(name, cols, rows, shell) {
     const url = new URL('/api/plugins/container/term', window.location.origin)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -385,7 +400,14 @@
       const logHost = ref(null)
       let active = true
       let pending = false
-      let timer = null
+      let source = null
+      async function show(text) {
+        const element = logHost.value
+        const atBottom = !element || element.scrollHeight - element.scrollTop - element.clientHeight < 32
+        output.value = trimLog(text)
+        await nextTick()
+        if (active && atBottom && logHost.value) logHost.value.scrollTop = logHost.value.scrollHeight
+      }
       async function refresh(showLoading = false) {
         if (pending || !active) return
         pending = true
@@ -394,12 +416,8 @@
           const result = await props.host.invoke('logs', { name: props.name })
           if (!active) return
           if (result?.ok === false) throw new Error(result.error || labels.noLogs)
-          const element = logHost.value
-          const atBottom = !element || element.scrollHeight - element.scrollTop - element.clientHeight < 32
-          output.value = typeof result?.output === 'string' ? result.output : ''
           error.value = ''
-          await nextTick()
-          if (active && atBottom && logHost.value) logHost.value.scrollTop = logHost.value.scrollHeight
+          await show(typeof result?.output === 'string' ? result.output : '')
         } catch (reason) {
           if (active) error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
@@ -407,17 +425,53 @@
           if (active) loading.value = false
         }
       }
-      onMounted(() => {
-        void refresh()
-        timer = window.setInterval(() => { if (automatic.value) void refresh() }, 3000)
+      function closeStream() {
+        source?.close()
+        source = null
+      }
+      // The stream sends the latest lines, then each new line.
+      function follow() {
+        closeStream()
+        if (!active) return
+        loading.value = true
+        const current = new EventSource(eventsURL('/logs', props.name))
+        source = current
+        let replay = true
+        current.onopen = () => {
+          if (source !== current) return
+          replay = true
+          loading.value = false
+          error.value = ''
+        }
+        current.onmessage = (event) => {
+          if (source !== current) return
+          // A reconnected stream starts again from the latest lines.
+          void show(`${replay ? '' : output.value}${event.data}\n`)
+          replay = false
+        }
+        current.addEventListener('end', () => { if (source === current) closeStream() })
+        current.onerror = () => {
+          if (source !== current || current.readyState !== EventSource.CLOSED) return
+          source = null
+          void refresh()
+        }
+      }
+      function reload() {
+        if (automatic.value) follow()
+        else void refresh(true)
+      }
+      onMounted(reload)
+      watch(automatic, (value) => {
+        if (value) follow()
+        else closeStream()
       })
-      onBeforeUnmount(() => { active = false; window.clearInterval(timer) })
+      onBeforeUnmount(() => { active = false; closeStream() })
       return () => h('div', { class: 'cm-logs', style: terminalSurfaceStyle }, [
         h('div', { class: 'cm-log-toolbar' }, [
           h('small', labels.recentLogs),
           h(NSpace, { align: 'center' }, { default: () => [
             h(NCheckbox, { checked: automatic.value, 'onUpdate:checked': value => { automatic.value = value } }, { default: () => labels.autoRefresh }),
-            h(NButton, { size: 'small', loading: loading.value, onClick: () => refresh(true) }, { default: () => labels.refresh }),
+            h(NButton, { size: 'small', loading: loading.value, onClick: reload }, { default: () => labels.refresh }),
           ] }),
         ]),
         error.value ? h(NAlert, { type: 'error', showIcon: false }, { default: () => error.value }) : null,
@@ -736,22 +790,16 @@
         return derivedImageName.value.length > 0
       })
 
-      let pullTimer = null
-      let listTimer = null
+      let events = null
+      let streamLive = false
+      let reconnectTimer = null
+      let reconnectDelay = 3000
+      let eventWaiters = []
       let machinesRequest = null
       let imagesRequest = null
 
       function pullActive(value) {
         return value && (value.state === 'running' || value.state === 'queued')
-      }
-      function stopPullPoll() {
-        if (pullTimer === null) return
-        window.clearInterval(pullTimer)
-        pullTimer = null
-      }
-      function startPullPoll() {
-        if (pullTimer !== null) return
-        pullTimer = window.setInterval(() => { void refreshPulls() }, 1000)
       }
       function pullStatus(name) {
         return pulls.value.find((entry) => entry.name === name) || null
@@ -818,14 +866,86 @@
         try {
           const result = await props.host.invoke('progress', {})
           pulls.value = Array.isArray(result?.pulls) ? result.pulls : []
-          if (pulls.value.some(pullActive)) startPullPoll()
-          else stopPullPoll()
         } catch (_) {
-          stopPullPoll()
+          // Keep the last known progress.
         }
       }
       async function refreshAll(showLoading = true) {
         await Promise.all([refreshMachines(showLoading), refreshImages(showLoading), refreshPulls()])
+      }
+
+      function streamEvent() {
+        const waiters = eventWaiters
+        eventWaiters = []
+        for (const done of waiters) done()
+      }
+      function closeStream() {
+        window.clearTimeout(reconnectTimer)
+        reconnectTimer = null
+        events?.close()
+        events = null
+        streamLive = false
+        streamEvent()
+      }
+      // Containers, images and pull progress arrive when they change.
+      function openStream() {
+        closeStream()
+        if (!enabled.value) return
+        const current = new EventSource(eventsURL())
+        events = current
+        const accept = (handler) => (event) => {
+          if (events !== current) return
+          const value = eventJSON(event)
+          if (value) handler(value)
+          streamEvent()
+        }
+        current.addEventListener('list', accept((value) => {
+          machines.value = parseListed(value.machines)
+          machinesLoading.value = false
+        }))
+        current.addEventListener('images', accept((value) => {
+          images.value = parseImages(value.images)
+          imagesLoading.value = false
+        }))
+        current.addEventListener('pulls', accept((value) => {
+          pulls.value = Array.isArray(value.pulls) ? value.pulls : []
+        }))
+        current.onopen = () => {
+          if (events !== current) return
+          streamLive = true
+          reconnectDelay = 3000
+        }
+        current.onerror = () => {
+          if (events !== current) return
+          streamLive = false
+          // The browser reconnects a dropped stream by itself, but gives up
+          // on an error reply, such as while the service restarts.
+          if (current.readyState !== EventSource.CLOSED) return
+          events = null
+          void refreshAll(false)
+          reconnectTimer = window.setTimeout(openStream, reconnectDelay)
+          reconnectDelay = Math.min(reconnectDelay * 2, 60000)
+        }
+      }
+      function reloadAll() {
+        if (!enabled.value) return refreshAll()
+        machinesLoading.value = true
+        if (!inToolbox) imagesLoading.value = true
+        openStream()
+      }
+      // After a successful change, wait briefly for the stream to report it.
+      async function syncAfterAction(changed = true) {
+        if (!streamLive) return refreshAll(false)
+        if (!changed) return
+        await new Promise((resolve) => {
+          const timer = window.setTimeout(done, 2000)
+          function done() {
+            window.clearTimeout(timer)
+            eventWaiters = eventWaiters.filter((entry) => entry !== done)
+            resolve()
+          }
+          eventWaiters.push(done)
+        })
       }
 
       function openCreate() {
@@ -916,10 +1036,9 @@
             pulls.value = [...pulls.value.filter((entry) => entry.name !== payload.name), {
               name: payload.name, image: payload.image, state: 'queued', percent: 0, detail: labels.pulled,
             }]
-            startPullPoll()
           }
           message.success(creating ? labels.created : labels.updated)
-          await refreshAll()
+          await syncAfterAction()
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
@@ -949,9 +1068,8 @@
           pulls.value = [...pulls.value.filter((entry) => entry.name !== name), {
             name, image, state: 'queued', percent: 0, detail: labels.pulled,
           }]
-          startPullPoll()
           message.success(labels.pulled)
-          await refreshPulls()
+          await syncAfterAction()
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
@@ -988,7 +1106,7 @@
           const result = await props.host.invoke('remove', { name: item.name, purge: false })
           if (result && result.error) error.value = result.error
           else message.success(labels.removed)
-          await refreshAll()
+          await syncAfterAction(!result?.error)
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
@@ -1004,9 +1122,10 @@
         error.value = ''
         try {
           const result = await props.host.invoke('remove_image', { name: item.name })
-          if (result && result.ok === false && result.error) error.value = result.error
+          const failed = result && result.ok === false && result.error
+          if (failed) error.value = result.error
           else message.success(labels.imageRemoved)
-          await refreshAll()
+          await syncAfterAction(!failed)
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
@@ -1025,9 +1144,10 @@
         error.value = ''
         try {
           const result = await props.host.invoke(method, { name })
-          if (result && result.ok === false && result.error) error.value = result.error
+          const failed = result && result.ok === false && result.error
+          if (failed) error.value = result.error
           else if (result && result.warning) error.value = result.warning
-          await refreshAll()
+          await syncAfterAction(!failed)
         } catch (reason) {
           error.value = reason instanceof Error ? reason.message : String(reason)
         } finally {
@@ -1059,21 +1179,12 @@
         }
       }
 
-      onMounted(() => {
-        void refreshAll()
-        listTimer = window.setInterval(() => {
-          void refreshMachines()
-          void refreshImages()
-        }, 3000)
-      })
+      onMounted(reloadAll)
       watch(enabled, (value) => {
-        if (!value) { logsName.value = ''; activeMenu.value = '' }
-        else void refreshAll()
+        if (!value) { logsName.value = ''; activeMenu.value = ''; closeStream() }
+        else reloadAll()
       })
-      onBeforeUnmount(() => {
-        stopPullPoll()
-        if (listTimer !== null) window.clearInterval(listTimer)
-      })
+      onBeforeUnmount(closeStream)
 
       function field(label, control) {
         return h('label', { class: 'cm-field' }, [h('span', label), control])
@@ -1179,7 +1290,7 @@
           inToolbox ? null : h('h2', labels.title),
           h(NSpace, { size: 'small' }, {
             default: () => [
-              h(NButton, { size: 'small', loading: machinesLoading.value || imagesLoading.value, onClick: () => refreshAll() }, { default: () => labels.refresh }),
+              h(NButton, { size: 'small', loading: machinesLoading.value || imagesLoading.value, onClick: reloadAll }, { default: () => labels.refresh }),
               !inToolbox && tab.value === 'containers'
                 ? h(NButton, { type: 'primary', onClick: openCreate, disabled: machines.value.length >= 16 || machinesLoading.value || imagesLoading.value || !enabled.value }, { default: () => labels.create })
                 : null,

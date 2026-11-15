@@ -1,8 +1,46 @@
 #include "../src/term.cpp"
 
 #include <cassert>
+#include <dirent.h>
 #include <fstream>
 #include <sys/prctl.h>
+
+// Event stream bodies count the entries of two test directories.
+std::string g_inventory_dir;
+std::string g_pulls_dir;
+
+int CountEntries(const std::string &path) {
+  int count = 0;
+  if (DIR *dir = opendir(path.c_str())) {
+    while (const dirent *entry = readdir(dir))
+      if (entry->d_name[0] != '.') ++count;
+    closedir(dir);
+  }
+  return count;
+}
+
+void TestInventory(std::string &list, std::string &images) {
+  list = "{\"machines\":" + std::to_string(CountEntries(g_inventory_dir)) + "}";
+  images = "{\"images\":[]}";
+}
+
+std::string TestPulls() {
+  return "{\"pulls\":" + std::to_string(CountEntries(g_pulls_dir)) + "}";
+}
+
+std::string TestLogUnit(const std::string &name) {
+  return name == "saved" ? "systemd-nspawn@saved.service" : "";
+}
+
+StatusFeed TestFeed() {
+  StatusFeed feed;
+  feed.inventory = TestInventory;
+  feed.pulls = TestPulls;
+  feed.log_unit = TestLogUnit;
+  feed.inventory_paths = {g_inventory_dir};
+  feed.pull_paths = {g_pulls_dir};
+  return feed;
+}
 
 struct HandshakeResult {
   bool accepted = false;
@@ -40,7 +78,7 @@ void ConcurrentSessions() {
   if (server == 0) {
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     setenv("ONEKVM_EXTENSION_SOCKET", directory, 1);
-    _exit(RunTerm());
+    _exit(RunTerm(TestFeed()));
   }
   auto connect = [&]() {
     const int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -120,7 +158,110 @@ void ConcurrentSessions() {
   assert(rmdir(directory) == 0);
 }
 
+// Reads until the stream contains every needle, or fails after the timeout.
+std::string ReadStream(int client, std::string &stream, std::initializer_list<const char *> needles,
+                       int timeout_ms = 2000) {
+  const auto found = [&] {
+    for (const char *needle : needles)
+      if (stream.find(needle) == std::string::npos) return false;
+    return true;
+  };
+  for (int waited = 0; !found(); waited += 50) {
+    assert(waited < timeout_ms);
+    pollfd ready = {client, POLLIN, 0};
+    if (poll(&ready, 1, 50) <= 0) continue;
+    char buffer[2048];
+    const auto size = read(client, buffer, sizeof(buffer));
+    assert(size > 0);
+    stream.append(buffer, static_cast<std::size_t>(size));
+  }
+  return stream;
+}
+
+void EventStreams() {
+  char directory[] = "/tmp/onekvm-events-test-XXXXXX";
+  assert(mkdtemp(directory));
+  g_inventory_dir = std::string(directory) + "/inventory";
+  g_pulls_dir = std::string(directory) + "/pulls";
+  assert(mkdir(g_inventory_dir.c_str(), 0700) == 0);
+  // The pulls directory appears later and is watched once it exists.
+  const std::string path = std::string(directory) + "/events.sock";
+  const pid_t server = fork();
+  assert(server >= 0);
+  if (server == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    setenv("ONEKVM_EXTENSION_SOCKET", directory, 1);
+    _exit(RunTerm(TestFeed()));
+  }
+  auto connect = [&]() {
+    const int client = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(client >= 0);
+    sockaddr_un address {};
+    address.sun_family = AF_UNIX;
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      if (::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0)
+        return client;
+      usleep(10000);
+    }
+    assert(false);
+    return -1;
+  };
+  auto request = [&](const std::string &target) {
+    const int client = connect();
+    const std::string head = "GET " + target + " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    assert(WriteAll(client, head.data(), head.size()));
+    return client;
+  };
+
+  const int client = request("/");
+  std::string stream;
+  ReadStream(client, stream, {"200 OK", "Content-Type: text/event-stream", "retry: 3000",
+                              "event: list\ndata: {\"machines\":0}\n\n",
+                              "event: images\ndata: {\"images\":[]}\n\n",
+                              "event: pulls\ndata: {\"pulls\":0}\n\n"});
+  stream.clear();
+  // Only the changed body is sent again.
+  std::ofstream(g_inventory_dir + "/web.json") << "{}";
+  ReadStream(client, stream, {"event: list\ndata: {\"machines\":1}\n\n"});
+  assert(stream.find("event: images") == std::string::npos);
+  assert(stream.find("event: pulls") == std::string::npos);
+  stream.clear();
+  assert(mkdir(g_pulls_dir.c_str(), 0700) == 0);
+  std::ofstream(g_pulls_dir + "/web.json") << "{}";
+  ReadStream(client, stream, {"event: pulls\ndata: {\"pulls\":1}\n\n"}, kRewatchMs + 2000);
+  assert(stream.find("event: list") == std::string::npos);
+  close(client);
+
+  const auto reply = [&](const std::string &target) {
+    const int logs = request(target);
+    std::string body;
+    ReadStream(logs, body, {"\r\n\r\n"});
+    close(logs);
+    return body;
+  };
+  assert(reply("/logs?name=bad!").find("400 Bad Request") != std::string::npos);
+  assert(reply("/logs?name=missing").find("404 Not Found") != std::string::npos);
+  assert(reply("/other").find("404 Not Found") != std::string::npos);
+  const int post = connect();
+  assert(WriteAll(post, "POST / HTTP/1.1\r\n\r\n", 20));
+  std::string refused;
+  ReadStream(post, refused, {"405 Method Not Allowed"});
+  close(post);
+
+  assert(kill(server, SIGTERM) == 0);
+  int status = 0;
+  assert(waitpid(server, &status, 0) == server && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert(access(path.c_str(), F_OK) < 0);
+  for (const auto &file : {g_inventory_dir + "/web.json", g_pulls_dir + "/web.json"})
+    assert(unlink(file.c_str()) == 0);
+  assert(rmdir(g_inventory_dir.c_str()) == 0 && rmdir(g_pulls_dir.c_str()) == 0);
+  assert(rmdir(directory) == 0);
+}
+
 int main() {
+  const auto frame = EventFrame("list", "{\"a\":1}\r\n{}");
+  assert(frame == "event: list\ndata: {\"a\":1}\ndata: {}\n\n");
   for (const auto *path : {"/bin/sh", "/bin/bash", "/usr/bin/fish", "/usr/local/bin/python3.12", "/opt/c++"})
     assert(ValidShellPath(path));
   for (const auto *path : {"", "/", "bash", "//bin/sh", "/bin/../sh", "/bin/./sh", "/bin/sh/",
@@ -164,4 +305,5 @@ int main() {
   int status;
   assert(waitpid(child, &status, WNOHANG) == -1 && errno == ECHILD);
   ConcurrentSessions();
+  EventStreams();
 }

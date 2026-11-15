@@ -1425,7 +1425,7 @@ int RunPull(const std::string &name, const std::string &image) {
   return 1;
 }
 
-std::string ProgressBody() {
+std::string PullsJSON() {
   std::ostringstream pulls;
   pulls << '[';
   bool first = true;
@@ -1454,13 +1454,19 @@ std::string ProgressBody() {
     }
   }
   pulls << ']';
+  return pulls.str();
+}
+
+std::string PullsBody() { return "{\"ok\":true,\"pulls\":" + PullsJSON() + "}"; }
+
+std::string ProgressBody() {
   std::string transfers;
   std::string transfer_error;
   RunCommand({"/usr/bin/importctl", "--class=machine", "--json=short",
               "--no-pager", "list-transfers"},
              transfers, transfer_error);
   std::ostringstream body;
-  body << "{\"ok\":true,\"pulls\":" << pulls.str() << ",\"transfers\":\""
+  body << "{\"ok\":true,\"pulls\":" << PullsJSON() << ",\"transfers\":\""
        << JSONEscape(transfers) << "\"}";
   return body.str();
 }
@@ -1515,11 +1521,14 @@ std::vector<ImageInfo> ParseImageList(const std::string &output) {
   return images;
 }
 
-std::string ImagesBody() {
+std::vector<ImageInfo> ListImages() {
   std::string output;
   std::string command_error;
   RunMachineCtl({"list-images"}, output, command_error);
-  const std::vector<ImageInfo> images = ParseImageList(output);
+  return ParseImageList(output);
+}
+
+std::string ImagesBody(const std::vector<ImageInfo> &images) {
   const std::vector<MachineSpec> specs = ListSavedSpecs();
   std::ostringstream body;
   body << "{\"ok\":true,\"images\":[";
@@ -1541,17 +1550,14 @@ std::string ImagesBody() {
   return body.str();
 }
 
-std::string ListBody() {
+std::string ListBody(const std::vector<ImageInfo> &image_list) {
   const std::vector<MachineSpec> specs = ListSavedSpecs();
   std::string running_output;
   std::string running_error;
   RunMachineCtl({"list"}, running_output, running_error);
   const std::set<std::string> running = ParseMachineNames(running_output);
-  std::string image_output;
-  std::string image_error;
-  RunMachineCtl({"list-images"}, image_output, image_error);
   std::set<std::string> images;
-  for (const ImageInfo &info : ParseImageList(image_output))
+  for (const ImageInfo &info : image_list)
     images.insert(info.name);
   std::ostringstream body;
   body << "{\"ok\":true,\"machines\":[";
@@ -1576,6 +1582,17 @@ std::string ListBody() {
   }
   body << "]}";
   return body.str();
+}
+
+void InventoryBodies(std::string &list, std::string &images) {
+  const std::vector<ImageInfo> image_list = ListImages();
+  list = ListBody(image_list);
+  images = ImagesBody(image_list);
+}
+
+std::string LogUnit(const std::string &name) {
+  MachineSpec spec;
+  return LoadSpec(name, spec) ? MachineUnit(name) : std::string();
 }
 
 int Health() {
@@ -1651,12 +1668,12 @@ bool Controller(std::string &error) {
   }
 
   if (method == "list") {
-    PrintInvoke(ListBody());
+    PrintInvoke(ListBody(ListImages()));
     return true;
   }
 
   if (method == "list_images") {
-    PrintInvoke(ImagesBody());
+    PrintInvoke(ImagesBody(ListImages()));
     return true;
   }
 
@@ -1917,7 +1934,16 @@ int main(int argc, char **argv) {
   } else if (argc == 2 && std::string_view(argv[1]) == "--health") {
     return Health();
   } else if (argc == 2 && std::string_view(argv[1]) == "--term") {
-    return RunTerm();
+    StatusFeed feed;
+    feed.inventory = InventoryBodies;
+    feed.pulls = PullsBody;
+    feed.log_unit = LogUnit;
+    EnsureDirectory(MachinesDir());
+    EnsureDirectory(PullsDir());
+    // machined records running containers; images live in /var/lib/machines.
+    feed.inventory_paths = {"/run/systemd/machines", "/var/lib/machines", MachinesDir()};
+    feed.pull_paths = {PullsDir()};
+    return RunTerm(feed);
   } else if (argc == 4 && std::string_view(argv[1]) == "--pull") {
     if (!ValidMachineName(argv[2]) || !ValidImageRef(argv[3])) {
       error = "invalid pull name or image reference";

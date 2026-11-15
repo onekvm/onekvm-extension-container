@@ -70,7 +70,8 @@
     "timeout_seconds": 20
   },
   "routes": [
-    {"path": "term", "backend": "unix", "socket": "term.sock", "auth": "session"}
+    {"path": "term", "backend": "unix", "socket": "term.sock", "auth": "session"},
+    {"path": "events", "backend": "unix", "socket": "events.sock", "auth": "session"}
   ],
   "methods": {
     "status": {"available_when_disabled": true},

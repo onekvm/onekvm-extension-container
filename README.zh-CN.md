@@ -26,7 +26,7 @@ systemd-nspawn / `importctl` 管理页。
   经典黑底白字配色和等宽字体。
 - 创建或编辑时可设置 CPU 配额和内存上限；留空不限制，100% 为一个 CPU
   核心，下次启动容器时生效。运行中的容器不能重复点击启动。
-- 容器日志显示最近 200 行启动和运行输出，可手动刷新或自动刷新；停止后仍可查看。
+- 容器日志显示最近 200 行启动和运行输出，开启自动刷新时持续显示新输出；停止后仍可查看。
 - 用 `machinectl` 列出、启动、停止机器。
 - 用 `importctl pull-oci` 拉取 OCI 镜像（需要主机 `systemd-container` 和
   `libarchive`）。
@@ -37,6 +37,14 @@ systemd-nspawn / `importctl` 管理页。
   可选择 `/bin/sh`、`/bin/bash` 等解释器，也可输入容器内已安装的解释器绝对
   路径；更换后点击重新连接会断开当前终端连接。未安装的解释器不会替换为其他
   解释器，断开连接不停止容器。
+- 同一服务在 `events.sock` 上提供 SSE，代理路径为
+  `/api/plugins/container/events`：`list`、`images`、`pulls` 事件分别携带同名
+  方法的返回体（拉取进度对应 `progress`，不含 `transfers`）。每次连接先发送三者，
+  之后只在内容变化时推送。变化由 inotify 监听 machined 的
+  `/run/systemd/machines`、`/var/lib/machines` 以及扩展数据目录下的 `machines`
+  和 `pulls` 得到，页面不再轮询。
+  `/api/plugins/container/events/logs?name=NAME` 先发送已保存容器最近 200 行
+  日志，再逐行推送新输出；无法继续读取日志时以 `end` 事件结束。
 
 扩展需要宿主的 `container-admin` 权限：以 root 运行于沙箱，只额外开放容器
 镜像和 nspawn 配置目录写入。端口转发也适用于没有 DHCP 客户端的 OCI 应用。

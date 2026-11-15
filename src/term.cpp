@@ -4,12 +4,14 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -26,11 +28,17 @@
 namespace {
 
 constexpr const char *kSocketName = "term.sock";
+constexpr const char *kEventsSocketName = "events.sock";
 constexpr const char *kMachineCtl = "/usr/bin/machinectl";
 constexpr const char *kWsMagic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 constexpr std::size_t kMaxHttp = 8192;
 constexpr std::size_t kMaxFrame = 32 * 1024;
 constexpr std::size_t kMaxSessions = 16;
+constexpr std::size_t kMaxStreams = 16;
+// Changes within this window go out as one event.
+constexpr std::int64_t kSettleMs = 250;
+constexpr std::int64_t kHeartbeatMs = 25000;
+constexpr std::int64_t kRewatchMs = 5000;
 volatile sig_atomic_t g_running = 1;
 
 void OnStop(int) { g_running = 0; }
@@ -522,8 +530,9 @@ bool ServeSession(int client, const std::string &name, const std::string &shell,
   return true;
 }
 
-bool Handshake(int client, std::string &name, std::string &shell, int &cols, int &rows) {
-  std::string request;
+// Reads one GET request head. Other methods and truncated heads get an error reply.
+bool ReadRequest(int client, std::string &request, std::string &target) {
+  request.clear();
   request.reserve(1024);
   char buffer[512];
   while (g_running && request.size() < kMaxHttp && request.find("\r\n\r\n") == std::string::npos) {
@@ -545,7 +554,15 @@ bool Handshake(int client, std::string &name, std::string &shell, int &cols, int
   const auto target_end = request.find(' ', 4);
   if (target_end == std::string::npos)
     return false;
-  const std::string target(request.substr(4, target_end - 4));
+  target = request.substr(4, target_end - 4);
+  return true;
+}
+
+bool Handshake(int client, std::string &name, std::string &shell, int &cols, int &rows) {
+  std::string request;
+  std::string target;
+  if (!ReadRequest(client, request, target))
+    return false;
   name = QueryValue(target, "name");
   cols = ParsePositive(QueryValue(target, "cols"), 80, 240);
   rows = ParsePositive(QueryValue(target, "rows"), 24, 120);
@@ -576,6 +593,294 @@ bool Handshake(int client, std::string &name, std::string &shell, int &cols, int
   return WriteAll(client, response, static_cast<std::size_t>(n));
 }
 
+void ServeTerminal(int client) {
+  std::string name, shell;
+  int cols = 80;
+  int rows = 24;
+  if (Handshake(client, name, shell, cols, rows) && g_running)
+    ServeSession(client, name, shell, cols, rows);
+}
+
+std::int64_t NowMs() {
+  timespec now {};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return static_cast<std::int64_t>(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+}
+
+constexpr std::string_view kEventStreamHead =
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n"
+    "X-Accel-Buffering: no\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+bool SendChunk(int fd, std::string_view data) {
+  if (data.empty())
+    return true;
+  char prefix[24];
+  const int n = std::snprintf(prefix, sizeof(prefix), "%zx\r\n", data.size());
+  return n > 0 && WriteAll(fd, prefix, static_cast<std::size_t>(n)) &&
+         WriteAll(fd, data.data(), data.size()) && WriteAll(fd, "\r\n", 2);
+}
+
+void EndStream(int fd) { WriteAll(fd, "0\r\n\r\n", 5); }
+
+bool StartStream(int fd) {
+  // Reconnect after a dropped stream sooner than the 5 s browser default.
+  return WriteAll(fd, kEventStreamHead.data(), kEventStreamHead.size()) &&
+         SendChunk(fd, "retry: 3000\n\n");
+}
+
+// One server-sent event. Each line becomes a data field; CR would also end a
+// line, so it is dropped.
+std::string EventFrame(std::string_view event, std::string_view data) {
+  std::string frame;
+  frame.reserve(data.size() + event.size() + 16);
+  if (!event.empty())
+    frame.append("event: ").append(event).push_back('\n');
+  frame += "data: ";
+  for (const char character : data) {
+    if (character == '\n')
+      frame += "\ndata: ";
+    else if (character != '\r')
+      frame.push_back(character);
+  }
+  frame += "\n\n";
+  return frame;
+}
+
+// The browser only reads from this connection when it closes it.
+bool ClientClosed(int client) {
+  char buffer[256];
+  const ssize_t n = recv(client, buffer, sizeof(buffer), MSG_DONTWAIT);
+  return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+int PollTimeout(std::int64_t wake, std::int64_t now) {
+  return static_cast<int>(std::clamp<std::int64_t>(wake - now, 0, kHeartbeatMs));
+}
+
+struct WatchedDirectory {
+  std::string path;
+  bool pulls = false;
+  int wd = -1;
+};
+
+// Sends the inventory and pull progress once, then again whenever a watched
+// directory changes and the result differs from what the page already has.
+bool ServeStatus(int client, const StatusFeed &feed) {
+  const int notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+  if (notify < 0)
+    return SendHttp(client, 503, "Service Unavailable", "cannot watch containers\n"), false;
+  std::vector<WatchedDirectory> watches;
+  for (const std::string &path : feed.inventory_paths)
+    if (!path.empty()) watches.push_back({path, false});
+  for (const std::string &path : feed.pull_paths)
+    if (!path.empty()) watches.push_back({path, true});
+  constexpr std::uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
+                                 IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR;
+  bool inventory_dirty = true;
+  bool pulls_dirty = true;
+  // A directory created later, such as machined's state directory before the
+  // first container starts, is watched once it exists.
+  const auto watch_missing = [&] {
+    bool missing = false;
+    for (WatchedDirectory &watch : watches) {
+      if (watch.wd >= 0) continue;
+      watch.wd = inotify_add_watch(notify, watch.path.c_str(), mask);
+      if (watch.wd < 0) missing = true;
+      else (watch.pulls ? pulls_dirty : inventory_dirty) = true;
+    }
+    return missing;
+  };
+  bool missing = watch_missing();
+  bool ok = StartStream(client);
+  std::string list, images, pulls;
+  std::int64_t now = NowMs();
+  std::int64_t settle_at = now;
+  std::int64_t last_write = now;
+  std::int64_t rewatch_at = now + kRewatchMs;
+  while (ok && g_running) {
+    now = NowMs();
+    const bool dirty = inventory_dirty || pulls_dirty;
+    if (dirty && now >= settle_at) {
+      std::string frames;
+      if (inventory_dirty && feed.inventory != nullptr) {
+        std::string next_list, next_images;
+        feed.inventory(next_list, next_images);
+        if (next_list != list) frames += EventFrame("list", list = std::move(next_list));
+        if (next_images != images) frames += EventFrame("images", images = std::move(next_images));
+      }
+      if (pulls_dirty && feed.pulls != nullptr) {
+        std::string next = feed.pulls();
+        if (next != pulls) frames += EventFrame("pulls", pulls = std::move(next));
+      }
+      inventory_dirty = pulls_dirty = false;
+      if (!frames.empty()) {
+        ok = SendChunk(client, frames);
+        last_write = NowMs();
+      }
+      continue;
+    }
+    if (missing && now >= rewatch_at) {
+      missing = watch_missing();
+      rewatch_at = now + kRewatchMs;
+      if (!dirty && (inventory_dirty || pulls_dirty)) settle_at = now;
+      continue;
+    }
+    if (now - last_write >= kHeartbeatMs) {
+      ok = SendChunk(client, ":\n\n");
+      last_write = now;
+      continue;
+    }
+    std::int64_t wake = last_write + kHeartbeatMs;
+    if (dirty) wake = std::min(wake, settle_at);
+    if (missing) wake = std::min(wake, rewatch_at);
+    struct pollfd fds[2] = {{client, POLLIN, 0}, {notify, POLLIN, 0}};
+    const int ready = poll(fds, 2, PollTimeout(wake, now));
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+        ((fds[0].revents & POLLIN) && ClientClosed(client)))
+      break;
+    if (!(fds[1].revents & POLLIN))
+      continue;
+    alignas(inotify_event) char buffer[4096];
+    for (;;) {
+      const ssize_t n = read(notify, buffer, sizeof(buffer));
+      if (n <= 0)
+        break;
+      for (const char *at = buffer; at < buffer + n;) {
+        const auto *event = reinterpret_cast<const inotify_event *>(at);
+        at += sizeof(inotify_event) + event->len;
+        if (event->mask & IN_Q_OVERFLOW) {
+          inventory_dirty = pulls_dirty = true;
+          continue;
+        }
+        for (WatchedDirectory &watch : watches) {
+          if (watch.wd != event->wd) continue;
+          (watch.pulls ? pulls_dirty : inventory_dirty) = true;
+          if (event->mask & IN_IGNORED) {
+            watch.wd = -1;
+            if (!missing) rewatch_at = NowMs() + kRewatchMs;
+            missing = true;
+          }
+        }
+      }
+    }
+    // Settle from the first change, so a steady series still goes out.
+    if (!dirty && (inventory_dirty || pulls_dirty)) settle_at = NowMs() + kSettleMs;
+  }
+  close(notify);
+  if (ok) EndStream(client);
+  return ok;
+}
+
+// Sends the latest 200 journal lines of a container, then each new line.
+bool ServeLogs(int client, const std::string &unit) {
+  int output[2];
+  if (pipe2(output, O_CLOEXEC) != 0)
+    return SendHttp(client, 503, "Service Unavailable", "cannot read logs\n"), false;
+  const pid_t child = fork();
+  if (child < 0) {
+    close(output[0]);
+    close(output[1]);
+    return SendHttp(client, 503, "Service Unavailable", "cannot read logs\n"), false;
+  }
+  if (child == 0) {
+    setpgid(0, 0);
+    signal(SIGPIPE, SIG_DFL);
+    const int null = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (null < 0 || dup2(null, STDIN_FILENO) < 0 || dup2(output[1], STDOUT_FILENO) < 0 ||
+        dup2(output[1], STDERR_FILENO) < 0)
+      _exit(127);
+    setenv("SYSTEMD_COLORS", "0", 1);
+    const std::string unit_argument = "--unit=" + unit;
+    execl("/usr/bin/journalctl", "journalctl", "--no-pager", "--quiet", "--no-hostname",
+          "--output=short-iso", "--lines=200", "--follow", unit_argument.c_str(),
+          static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  close(output[1]);
+  bool ok = StartStream(client);
+  bool ended = false;
+  std::string pending;
+  std::int64_t last_write = NowMs();
+  while (ok && g_running) {
+    const std::int64_t now = NowMs();
+    if (now - last_write >= kHeartbeatMs) {
+      ok = SendChunk(client, ":\n\n");
+      last_write = now;
+      continue;
+    }
+    struct pollfd fds[2] = {{client, POLLIN, 0}, {output[0], POLLIN, 0}};
+    const int ready = poll(fds, 2, PollTimeout(last_write + kHeartbeatMs, now));
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) ||
+        ((fds[0].revents & POLLIN) && ClientClosed(client)))
+      break;
+    if (!(fds[1].revents & (POLLIN | POLLHUP | POLLERR)))
+      continue;
+    char buffer[4096];
+    const ssize_t n = read(output[0], buffer, sizeof(buffer));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      ended = true;
+      break;
+    }
+    pending.append(buffer, static_cast<std::size_t>(n));
+    // Complete lines only, unless one line alone outgrows the read size.
+    const auto newline = pending.rfind('\n');
+    if (newline == std::string::npos && pending.size() < sizeof(buffer))
+      continue;
+    const std::size_t length = newline == std::string::npos ? pending.size() : newline;
+    ok = SendChunk(client, EventFrame("", std::string_view(pending).substr(0, length)));
+    pending.erase(0, newline == std::string::npos ? length : length + 1);
+    last_write = NowMs();
+  }
+  close(output[0]);
+  StopShell(child);
+  if (ok && ended) {
+    if (!pending.empty()) ok = SendChunk(client, EventFrame("", pending));
+    // The page stops instead of reconnecting to a log that cannot be read.
+    if (ok) ok = SendChunk(client, EventFrame("end", ""));
+  }
+  if (ok) EndStream(client);
+  return ok;
+}
+
+void ServeEvents(int client, const StatusFeed &feed) {
+  std::string request;
+  std::string target;
+  if (!ReadRequest(client, request, target))
+    return;
+  const std::string path = target.substr(0, target.find('?'));
+  if (path == "/") {
+    ServeStatus(client, feed);
+    return;
+  }
+  if (path == "/logs") {
+    const std::string name = QueryValue(target, "name");
+    if (!ValidMachineName(name)) {
+      SendHttp(client, 400, "Bad Request", "invalid machine name\n");
+      return;
+    }
+    const std::string unit = feed.log_unit != nullptr ? feed.log_unit(name) : std::string();
+    if (unit.empty()) {
+      SendHttp(client, 404, "Not Found", "container not found\n");
+      return;
+    }
+    ServeLogs(client, unit);
+    return;
+  }
+  SendHttp(client, 404, "Not Found", "not found\n");
+}
+
 int ListenSocket(const std::string &path) {
   unlink(path.c_str());
   const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -599,67 +904,84 @@ int ListenSocket(const std::string &path) {
 
 } // namespace
 
-int RunTerm() {
+int RunTerm(const StatusFeed &feed) {
   const char *directory = std::getenv("ONEKVM_EXTENSION_SOCKET");
   if (directory == nullptr || *directory == '\0') {
     std::fprintf(stderr, "onekvm-container: ONEKVM_EXTENSION_SOCKET is unset\n");
     return 1;
   }
-  const std::string path = std::string(directory) + "/" + kSocketName;
+  const std::string paths[2] = {std::string(directory) + "/" + kSocketName,
+                                std::string(directory) + "/" + kEventsSocketName};
   struct sigaction action {};
   action.sa_handler = OnStop;
   sigemptyset(&action.sa_mask);
   sigaction(SIGTERM, &action, nullptr);
   sigaction(SIGINT, &action, nullptr);
   signal(SIGPIPE, SIG_IGN);
-  const int listener = ListenSocket(path);
-  if (listener < 0) {
-    std::fprintf(stderr, "onekvm-container: cannot listen on %s: %s\n",
-                 path.c_str(), std::strerror(errno));
-    return 1;
+  int listeners[2] = {-1, -1};
+  for (int index = 0; index < 2; ++index) {
+    listeners[index] = ListenSocket(paths[index]);
+    if (listeners[index] < 0) {
+      std::fprintf(stderr, "onekvm-container: cannot listen on %s: %s\n",
+                   paths[index].c_str(), std::strerror(errno));
+      if (index == 1) {
+        close(listeners[0]);
+        unlink(paths[0].c_str());
+      }
+      return 1;
+    }
   }
-  std::vector<pid_t> workers;
+  // Terminal sessions and event streams have separate limits.
+  std::vector<pid_t> workers[2];
   while (g_running) {
-    ReapWorkers(workers);
-    struct pollfd pfd = {listener, POLLIN, 0};
-    const int ready = poll(&pfd, 1, 1000);
+    ReapWorkers(workers[0]);
+    ReapWorkers(workers[1]);
+    struct pollfd fds[2] = {{listeners[0], POLLIN, 0}, {listeners[1], POLLIN, 0}};
+    const int ready = poll(fds, 2, 1000);
     if (ready < 0) {
       if (errno == EINTR)
         continue;
       break;
     }
-    if (ready == 0)
-      continue;
-    const int client = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
-    if (client < 0)
-      continue;
-    ReapWorkers(workers);
-    // Bound stalled handshakes and partial frames as well as active terminals.
-    const timeval timeout = {10, 0};
-    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    if (workers.size() >= kMaxSessions) {
-      SendHttp(client, 503, "Service Unavailable", "terminal session limit reached\n");
+    for (int index = 0; index < 2 && g_running; ++index) {
+      if (!(fds[index].revents & POLLIN))
+        continue;
+      const int client = accept4(listeners[index], nullptr, nullptr, SOCK_CLOEXEC);
+      if (client < 0)
+        continue;
+      const bool stream = index == 1;
+      std::vector<pid_t> &pool = workers[index];
+      ReapWorkers(pool);
+      // Bound stalled requests and writes as well as active terminals.
+      const timeval timeout = {10, 0};
+      setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+      setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+      if (pool.size() >= (stream ? kMaxStreams : kMaxSessions)) {
+        SendHttp(client, 503, "Service Unavailable",
+                 stream ? "event stream limit reached\n" : "terminal session limit reached\n");
+        close(client);
+        continue;
+      }
+      const pid_t worker = fork();
+      if (worker == 0) {
+        close(listeners[0]);
+        close(listeners[1]);
+        if (stream) ServeEvents(client, feed);
+        else ServeTerminal(client);
+        close(client);
+        _exit(0);
+      }
+      if (worker > 0) pool.push_back(worker);
+      else SendHttp(client, 503, "Service Unavailable",
+                    stream ? "cannot start event stream\n" : "cannot start terminal session\n");
       close(client);
-      continue;
     }
-    const pid_t worker = fork();
-    if (worker == 0) {
-      close(listener);
-      std::string name, shell;
-      int cols = 80;
-      int rows = 24;
-      if (Handshake(client, name, shell, cols, rows) && g_running)
-        ServeSession(client, name, shell, cols, rows);
-      close(client);
-      _exit(0);
-    }
-    if (worker > 0) workers.push_back(worker);
-    else SendHttp(client, 503, "Service Unavailable", "cannot start terminal session\n");
-    close(client);
   }
-  close(listener);
-  unlink(path.c_str());
-  StopWorkers(workers);
+  for (int index = 0; index < 2; ++index) {
+    close(listeners[index]);
+    unlink(paths[index].c_str());
+  }
+  StopWorkers(workers[0]);
+  StopWorkers(workers[1]);
   return 0;
 }
