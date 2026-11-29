@@ -1,5 +1,5 @@
 {
-  "manifest_version": 1,
+  "manifest_version": 2,
   "id": "container",
   "i18n": {
     "default": {
@@ -23,7 +23,7 @@
   "homepage": "https://github.com/onekvm/onekvm-extension-container",
   "entrypoint": "bin/onekvm-container",
   "kernel_modules": ["bridge", "macvlan", "veth"],
-  "permissions": ["network", "container-admin"],
+  "permissions": ["network", "container-admin", "storage-transaction-write"],
   "capabilities": [],
   "services": [{
     "id": "term",
@@ -79,14 +79,14 @@
     "list_images": {},
     "progress": {},
     "logs": {},
-    "create": {},
-    "update": {},
-    "remove": {},
-    "remove_image": {},
-    "start": {},
+    "create": {"writes_userdata": true},
+    "update": {"writes_userdata": true},
+    "remove": {"writes_userdata": true},
+    "remove_image": {"writes_userdata": true},
+    "start": {"writes_userdata": true},
     "stop": {},
-    "pull": {},
-    "pull_image": {}
+    "pull": {"writes_userdata": true},
+    "pull_image": {"writes_userdata": true}
   },
   "settings_schema": {
     "type": "object",

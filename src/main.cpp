@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <net/if.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -952,24 +954,31 @@ void RemovePullState(const std::string &name) {
     unlink(path.c_str());
 }
 
+std::vector<MachineSpec> LegacySpecs(std::string_view input) {
+  std::string_view settings;
+  std::string machines_json;
+  if (FindObjectMember(input, "settings", settings))
+    ObjectString(settings, "machines_json", machines_json);
+  std::vector<MachineSpec> specs;
+  for (const auto object : JsonArrayObjects(machines_json)) {
+    MachineSpec spec = ParseMachineObject(object);
+    std::string error;
+    if (ValidSpec(spec, error))
+      specs.push_back(std::move(spec));
+  }
+  return specs;
+}
+
 void MigrateSettings(std::string_view input) {
   if (!EnsureDirectory(MachinesDir()))
     return;
   const std::string marker = MachinesDir() + "/.migrated";
   if (PathExists(marker))
     return;
-  if (ListSavedSpecs().empty()) {
-    std::string_view settings;
-    std::string machines_json;
-    if (FindObjectMember(input, "settings", settings))
-      ObjectString(settings, "machines_json", machines_json);
-    for (const std::string_view object : JsonArrayObjects(machines_json)) {
-      MachineSpec spec = ParseMachineObject(object);
-      std::string spec_error;
-      if (!ValidSpec(spec, spec_error))
-        continue;
-      WriteSpec(spec);
-    }
+  for (const MachineSpec &spec : LegacySpecs(input)) {
+    MachineSpec saved;
+    if (!LoadSpec(spec.name, saved) && !WriteSpec(spec))
+      return;
   }
   const std::string tmp = marker + ".tmp";
   std::ofstream output(tmp, std::ios::binary | std::ios::trunc);
@@ -1080,7 +1089,7 @@ void PrintQueueImagePull(const std::string &name, const std::string &image) {
             << JSONEscape(name) << "\"}}";
 }
 
-// importctl translates OCI Entrypoint, Cmd, Env and WorkingDir into [Exec].
+// The systemd OCI puller translates Entrypoint, Cmd, Env and WorkingDir into [Exec].
 // Keep that translation intact; only the extension's own settings go in /etc.
 std::string ImageExecSettings(const std::string &settings) {
   std::istringstream input(settings);
@@ -1247,19 +1256,27 @@ bool ConfigureResources(const MachineSpec &spec, std::string &error) {
 
 bool StopMachine(const std::string &name, std::string &output, std::string &error) {
   const std::string registration = "/run/systemd/machines/" + name;
-  if (!PathExists(registration)) return true;
   const std::string unit = MachineUnit(name);
+  if (!PathExists(registration)) {
+    // A start can be queued before machined publishes its registration.
+    RunCommand({"/usr/bin/systemctl", "is-active", unit}, output, error, 2);
+    const std::string state = LastDetailLine(output);
+    if (state != "active" && state != "activating" && state != "deactivating")
+      return true;
+  }
   auto stopped = [&]() {
     std::string ignored, ignored_error;
     // Wait for supervisor cleanup before clearing the exit status of a
     // deliberately terminated PID 1. A successful user stop is not a failure.
-    RunCommand({"/usr/bin/systemctl", "stop", unit}, ignored, ignored_error, 2);
+    if (!RunCommand({"/usr/bin/systemctl", "stop", unit}, output, error, 3))
+      return false;
     RunCommand({"/usr/bin/systemctl", "reset-failed", unit}, ignored, ignored_error, 2);
     return true;
   };
   // machinectl stop requests an init-system shutdown, which OCI applications
   // do not implement. Stopping nspawn forwards the image's KillSignal instead.
-  if (!RunCommand({"/usr/bin/systemctl", "--no-block", "stop", unit}, output, error)) return false;
+  if (!RunCommand({"/usr/bin/systemctl", "--no-block", "stop", unit}, output, error))
+    return !PathExists(registration) && error.find("not loaded") != std::string::npos;
   for (unsigned attempt = 0; attempt < 50; ++attempt) {
     if (!PathExists(registration)) return stopped();
     usleep(100000);
@@ -1341,8 +1358,47 @@ bool ConfigureNetwork(const MachineSpec &spec, std::string &error) {
       guest_command({"route", "replace", "default", "via", gateway});
 }
 
+class PullWriteLease {
+public:
+  ~PullWriteLease() {
+    if (fd_ >= 0)
+      close(fd_);
+  }
+
+  bool Open() {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::strcpy(address.sun_path, "/run/onekvm/extension-userdata-write.sock");
+    fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd_ < 0)
+      return false;
+    const timeval timeout{30, 0};
+    return setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+           connect(fd_, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+           send(fd_, "R", 1, MSG_NOSIGNAL) == 1 && ReadReply();
+  }
+
+  bool Finish() { return shutdown(fd_, SHUT_WR) == 0 && ReadReply(); }
+
+private:
+  bool ReadReply() const {
+    for (char expected : std::string_view("ok\n")) {
+      char byte;
+      if (read(fd_, &byte, 1) != 1 || byte != expected)
+        return false;
+    }
+    return true;
+  }
+  int fd_ = -1;
+};
+
 int RunPull(const std::string &name, const std::string &image) {
-  WritePullState(name, image, "running", 0, "starting importctl");
+  PullWriteLease lease;
+  if (!lease.Open()) {
+    std::cerr << "userdata write access is unavailable for image pull\n";
+    return 1;
+  }
+  WritePullState(name, image, "running", 0, "starting OCI pull");
   int pipefd[2];
   if (pipe(pipefd) != 0) {
     WritePullState(name, image, "failed", 0, std::strerror(errno));
@@ -1363,7 +1419,10 @@ int RunPull(const std::string &name, const std::string &image) {
     close(pipefd[1]);
     setenv("SYSTEMD_COLORS", "0", 1);
     setenv("SYSTEMD_URLIFY", "0", 1);
-    execl("/usr/bin/importctl", "importctl", "--class=machine", "pull-oci", "--",
+    // Keep the actual puller in this process group. importctl can detach its
+    // importd transfer, which would otherwise outlive the write lease.
+    execl("/usr/lib/systemd/systemd-pull", "systemd-pull", "--system",
+          "--class=machine", "--image-root=/var/lib/machines", "oci", "--",
           image.c_str(), name.c_str(), static_cast<char *>(nullptr));
     _exit(127);
   }
@@ -1418,10 +1477,10 @@ int RunPull(const std::string &name, const std::string &image) {
   const std::string detail = LastDetailLine(log);
   if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
     WritePullState(name, image, "done", 100, detail.empty() ? "done" : detail);
-    return 0;
+    return lease.Finish() ? 0 : 1;
   }
   WritePullState(name, image, "failed", percent,
-                 detail.empty() ? "importctl failed" : detail);
+                 detail.empty() ? "OCI pull failed" : detail);
   return 1;
 }
 
@@ -1550,8 +1609,11 @@ std::string ImagesBody(const std::vector<ImageInfo> &images) {
   return body.str();
 }
 
-std::string ListBody(const std::vector<ImageInfo> &image_list) {
-  const std::vector<MachineSpec> specs = ListSavedSpecs();
+std::string ListBody(const std::vector<ImageInfo> &image_list,
+                     std::string_view settings = {}) {
+  std::vector<MachineSpec> specs = ListSavedSpecs();
+  if (!PathExists(MachinesDir() + "/.migrated") && specs.empty())
+    specs = LegacySpecs(settings);
   std::string running_output;
   std::string running_error;
   RunMachineCtl({"list"}, running_output, running_error);
@@ -1597,7 +1659,8 @@ std::string LogUnit(const std::string &name) {
 
 int Health() {
   if (!FileExists("/usr/bin/systemd-nspawn") ||
-      !FileExists("/usr/bin/importctl") || !FileExists("/usr/bin/machinectl")) {
+      !FileExists("/usr/bin/importctl") || !FileExists("/usr/bin/machinectl") ||
+      !FileExists("/usr/lib/systemd/systemd-pull")) {
     std::cerr << "host systemd-container tools are missing\n";
     return 1;
   }
@@ -1639,6 +1702,17 @@ bool Controller(std::string &error) {
     }
     bool enabled = true;
     ObjectBool(input, "enabled", enabled);
+    if (event == "disable") {
+      for (const MachineSpec &spec : ListSavedSpecs()) {
+        std::string output;
+        if (!StopMachine(spec.name, output, error)) {
+          error = "cannot stop " + spec.name + ": " + error;
+          return false;
+        }
+      }
+    }
+    if (event == "enable" || event == "config_changed")
+      MigrateSettings(input);
     if (event == "disable" || !enabled)
       PrintRemoveAll();
     else
@@ -1650,7 +1724,9 @@ bool Controller(std::string &error) {
   ObjectString(input, "method", method);
   std::string_view request;
   FindObjectMember(input, "request", request);
-  MigrateSettings(input);
+  if (method == "create" || method == "update" || method == "remove" ||
+      method == "start" || method == "pull")
+    MigrateSettings(input);
 
   if (method == "status") {
     const bool nspawn = FileExists("/usr/bin/systemd-nspawn");
@@ -1668,7 +1744,7 @@ bool Controller(std::string &error) {
   }
 
   if (method == "list") {
-    PrintInvoke(ListBody(ListImages()));
+    PrintInvoke(ListBody(ListImages(), input));
     return true;
   }
 
@@ -1820,10 +1896,11 @@ bool Controller(std::string &error) {
     }
     bool purge = true;
     ObjectBool(request, "purge", purge);
-    std::string remove_error;
-    if (purge && !RunCommand({"/usr/bin/machinectl", "remove", name}, output,
-                             command_error, 4))
-      remove_error = command_error;
+    if (purge && ImagePresent(name, {}) &&
+        !RunCommand({"/usr/bin/machinectl", "remove", name}, output, command_error, 4)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"" + JSONEscape(command_error) + "\"}");
+      return true;
+    }
     unlink(SpecPath(name).c_str());
     RemoveNspawnFiles(name);
     RemovePullState(name);
@@ -1831,8 +1908,6 @@ bool Controller(std::string &error) {
     body << "{\"actions\":[{\"type\":\"remove\",\"name\":\""
          << PullInstanceName(name) << "\"}],\"response\":{\"ok\":true,\"name\":\""
          << JSONEscape(name) << '"';
-    if (!remove_error.empty())
-      body << ",\"purged\":false,\"error\":\"" << JSONEscape(remove_error) << '"';
     body << "}}";
     std::cout << body.str();
     return true;
@@ -1866,15 +1941,23 @@ bool Controller(std::string &error) {
     MachineSpec spec;
     spec.name = name;
     spec.network = "host";
-    LoadSpec(name, spec);
+    if (method == "start" && !LoadSpec(name, spec)) {
+      PrintInvoke("{\"ok\":false,\"error\":\"container not found\"}");
+      return true;
+    }
     spec.name = name;
     if (method == "start" && PathExists(("/run/systemd/machines/" + name).c_str())) {
       PrintInvoke("{\"ok\":true,\"name\":\"" + JSONEscape(name) + "\"}");
       return true;
     }
     std::string nspawn_path;
-    if (method == "start")
+    if (method == "start") {
       nspawn_path = WriteNspawnFile(spec);
+      if (!NspawnPathApplied(nspawn_path)) {
+        PrintInvoke("{\"ok\":false,\"error\":\"cannot apply nspawn settings\"}");
+        return true;
+      }
+    }
     std::string output;
     std::string command_error;
     if (method == "start" && !ConfigureResources(spec, command_error)) {
@@ -1938,8 +2021,6 @@ int main(int argc, char **argv) {
     feed.inventory = InventoryBodies;
     feed.pulls = PullsBody;
     feed.log_unit = LogUnit;
-    EnsureDirectory(MachinesDir());
-    EnsureDirectory(PullsDir());
     // machined records running containers; images live in /var/lib/machines.
     feed.inventory_paths = {"/run/systemd/machines", "/var/lib/machines", MachinesDir()};
     feed.pull_paths = {PullsDir()};

@@ -22,4 +22,4 @@ EXTRA_OECMAKE += " \
 
 # systemd-container stays a host/system package (not an IPKS platform
 # dependency). The plugin-manager inspector would reject it as Depends.
-RDEPENDS:${PN} += "onekvm-kernel-module-container"
+RDEPENDS:${PN} += "onekvm-kernel-module-container onekvm-extension-storage-runtime-write"

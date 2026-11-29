@@ -121,6 +121,9 @@ export ONEKVM_EXTENSION_DATA="$legacy"
 migrated=$(printf '%s' '{"event":"invoke","extension_id":"container","method":"list","settings":{"machines_json":"[{\"name\":\"legacy\",\"image\":\"docker.io/library/alpine:latest\",\"network\":\"host\"}]"}}' |
   "$build/onekvm-container" --controller)
 printf '%s' "$migrated" | grep -q '"name":"legacy"'
+test ! -e "$legacy/machines"
+printf '%s' '{"event":"enable","extension_id":"container","enabled":true,"settings":{"machines_json":"[{\"name\":\"legacy\",\"image\":\"docker.io/library/alpine:latest\",\"network\":\"host\"}]"}}' |
+  "$build/onekvm-container" --controller >/dev/null
 test -f "$legacy/machines/legacy.json"
 test -f "$legacy/machines/.migrated"
 printf '%s' '{"event":"invoke","extension_id":"container","method":"remove","request":{"name":"legacy","purge":true}}' |
